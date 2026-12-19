@@ -213,12 +213,57 @@ class LiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 st2.set_compass("north")
 
+    def test_fit_path_loss_and_calibration_persists(self):
+        # synthetic RSSI from Tx=-50 dBm, n=3.0 at 1, 2, 4 m
+        tx, n = -50.0, 3.0
+        pts = [{"distance_m": d, "rssi_dbm_est": tx - 10.0 * n * math.log10(d)}
+               for d in (1.0, 2.0, 4.0)]
+        model = rf.fit_path_loss(pts)
+        self.assertTrue(model["calibrated"])
+        self.assertTrue(model["fitted"])
+        self.assertAlmostEqual(model["tx_dbm"], tx, places=1)
+        self.assertAlmostEqual(model["n"], n, places=2)
+        self.assertLess(model["rmse_db"], 0.05)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "calibration.json"
+            st = rf.EnvironmentState(self._fake_scan, interval=0.5, calibration_path=cp)
+            self.assertFalse(st.status()["calibration"]["model"]["calibrated"])
+            st.refresh()
+            cal = st.add_calibration_point(distance_m=2.0, bssid="00:11:22:33:44:55", note="phone 2m")
+            self.assertEqual(len(cal["points"]), 1)
+            self.assertTrue(cal["model"]["calibrated"])
+            self.assertIn("00:11:22:33:44:55", cal["models"])
+            self.assertTrue(cp.exists())
+            s = st.status()
+            net = [x for x in s["networks"] if x["bssid"] == "00:11:22:33:44:55"][0]
+            self.assertAlmostEqual(net["distance_m"], 2.0, delta=0.05)
+            self.assertEqual(net["distance_source"], "device")
+            # restart: calibration loaded from disk
+            st2 = rf.EnvironmentState(self._fake_scan, interval=0.5, calibration_path=cp)
+            s2 = st2.status()
+            self.assertTrue(s2["calibration"]["model"]["calibrated"])
+            self.assertEqual(len(s2["calibration"]["points"]), 1)
+            net2 = [x for x in s2["networks"] if x["bssid"] == "00:11:22:33:44:55"]
+            # (networks empty before refresh, but calibration persisted)
+            self.assertEqual(net2, [])
+            st2.refresh()
+            net2 = [x for x in st2.status()["networks"] if x["bssid"] == "00:11:22:33:44:55"][0]
+            self.assertAlmostEqual(net2["distance_m"], 2.0, delta=0.05)
+            with self.assertRaises(ValueError):
+                st2.add_calibration_point(distance_m=-1)
+            with self.assertRaises(ValueError):
+                st2.add_calibration_point(distance_m=1, bssid="ff:ff:ff:ff:ff:ff")
+            st2.clear_calibration()
+            self.assertFalse(st2.status()["calibration"]["model"]["calibrated"])
+
     def test_http_api_and_dashboard(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = Path(tmp) / "obs.jsonl"
             cp = Path(tmp) / "compass.json"
+            cp2 = Path(tmp) / "calibration.json"
             st = rf.EnvironmentState(self._fake_scan, interval=0.5, obs_path=rec, record_path=rec,
-                                     compass_path=cp)
+                                     compass_path=cp, calibration_path=cp2)
             srv = rf.make_server(st, "127.0.0.1", 0)
             port = srv.server_address[1]
             base = f"http://127.0.0.1:{port}"
@@ -249,11 +294,36 @@ class LiveTests(unittest.TestCase):
                     html = r.read().decode("utf-8")
                 self.assertIn("<canvas", html)
                 self.assertIn("id=\"posmap\"", html)
-                self.assertIn("id=\"stepXp\"", html)
+                self.assertIn("id=\"posSnap\"", html)
+                self.assertIn("id=\"calNet\"", html)
+                self.assertIn("id=\"appVersion\"", html)
+                self.assertIn("/api/calibration", html)
                 self.assertIn("/api/status", html)
                 self.assertIn("/api/compass", html)
                 self.assertIn("/api/stream", html)
                 self.assertNotIn("https://", html)
+
+                with urllib.request.urlopen(base + "/api/calibration", timeout=5) as r:
+                    cal0 = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(cal0["model"]["calibrated"])
+                req = urllib.request.Request(
+                    base + "/api/calibration",
+                    data=json.dumps({"bssid": "00:11:22:33:44:55", "distance_m": 2.0,
+                                     "note": "test"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    cal_d = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(cal_d["calibration"]["model"]["calibrated"])
+                self.assertEqual(cal_d["calibration"]["model"]["n"], 2.8)
+                net55 = [n for n in cal_d["networks"] if n["bssid"] == "00:11:22:33:44:55"][0]
+                self.assertAlmostEqual(net55["distance_m"], 2.0, delta=0.1)
+                self.assertEqual(net55["distance_source"], "device")
+                self.assertTrue(cp2.exists())
+                req = urllib.request.Request(base + "/api/calibration", method="DELETE")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    cal_clr = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(cal_clr["calibration"]["model"]["calibrated"])
+                self.assertEqual(cal_clr["calibration"]["points"], [])
 
                 with urllib.request.urlopen(base + "/api/compass", timeout=5) as r:
                     comp = json.loads(r.read().decode("utf-8"))

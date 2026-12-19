@@ -80,20 +80,25 @@ py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt
 - **Realtime GUI:** หน้าเว็บ `${host}/` เป็น HTML self-contained (vanilla JS `<canvas>`) — หมุน 3D/ลากหมุน/ซูมได้, แท่ง 3D สูงตามความแรง, สีตามระดับสัญญาณ, เส้นสแกนเรดาร์, การ์ดสรุป, ตารางเครือข่ายพร้อม sparkline ประวัติ RSSI, ชี้ที่แท่งเพื่อดูรายละเอียด
 - **แกน X/Y/Z + สเกลระยะทางชัดเจน:** ในภาพ 3D มีลูกศรพื้น **+X แดง (ซ้าย–ขวา)**, **+Y เขียว (หน้า–หลัง)**, แกน **−X/−Y** เส้นประ, วงแหวนมีป้ายระยะเชิงสัญญาณ `1.6 / 3.1 / 4.7 / 6.2 ม.`, มุมขวาล่างมี gizmo **X/Y/Z** หมุนตามมุมมอง (Z น้ำเงิน = ความสูง ใช้บันทึกเท่านั้น · ความสูงของแท่ง = ความแรง % ไม่ใช่ Z)
 - **จุดเดิม → จุดใหม่:** มีแผนที่ X–Y มุมมองด้านบน (`#posmap`) แสดง **จุดเดิม** (วงแหวนสีส้ม + พิกัด), **จุดใหม่** (จุดเขียว + พิกัด), ลูกศร/ระยะที่ขยับ `Δx, Δy, กี่เมตร`, จุดสำรวจทั้งหมดสีฟ้า, เส้นกริดทุก 2 ม. พร้อมเลขระยะ, **แถบสเกลระยะทาง (ม.)** มุมขวาบน และเข็ม N — ค่าเหล่านี้อยู่ใน `/api/status` เป็น `previous_position`, `last_move`, `recorded_points`
-- **เดินย้ายโน้ตบุ๊ก → ข้อมูล 3D เพิ่มเอง:** ในหน้าเว็บช่อง **X (แดง) / Y (เขียว) / Z (น้ำเงิน) เมตร** + ปุ่ม `📍 ตั้งตำแหน่ง + สแกน` และปุ่มเดินด่วน `X ±2`, `Y ±2`, `Z ±0.5` (หรือ `POST /api/position`) — ระบบจะสแกนแล้ว **append observation `(x, y, z, samples)` ลงไฟล์ `--record` ให้อัตโนมัติ** ทุกครั้ง (แม้อยู่จุดเดิมก็บันทึกเพิ่ม); พอมี **≥ 3 จุดที่ต่างกัน** จะประมาณตำแหน่ง AP `(x, y)` ให้เองในตาราง (โน้ตบุ๊กไม่มี GPS จึงกำหนดระยะเดินเองเป็นเมตร)
+- **เดินย้ายโน้ตบุ๊ก → คลิกแผนที่ 2D → ข้อมูล 3D เพิ่มเอง:** ในหน้าเว็บ **คลิกบนแผนที่ X–Y (`#posmap`)** ตรงตำแหน่งที่คุณอยู่ (snap 0.5 ม. เปิด/ปิดได้) — ไม่มีช่องพิมพ์ x/y/z และไม่มีปุ่มเดิน ลูกศรแล้ว ระบบจะสแกนแล้ว **append observation `(x, y, z)` ลงไฟล์ `--record` ให้อัตโนมัติ** ทุกครั้ง (z ใช้ค่าปัจจุบัน/ค่าเริ่มต้น 1.0 ม. — กำหนด z ผ่าน `POST /api/position` ได้ถ้าต้องการ); พอมี **≥ 3 จุดที่ต่างกัน** จะประมาณตำแหน่ง AP `(x, y)` ให้เองในตาราง
+- **Version บนหน้าจอ:** มุมขวาบนมีป้าย **`v1.2.0`** (อ่านจาก `/api/status.version`) และ footer แสดงเวอร์ชันเดียวกัน — กด F5 แล้วดูเลข version เพื่อรู้ว่าอัปเดตหน้าเว็บล่าสุดหรือยัง; CLI: `py rf_sonar.py --version`
+- **Calibrate ระยะทางอุปกรณ์ (มือถือ 1–2 เครื่องเปิด hotspot):** ดูหัวข้อ "Calibrate ระยะทาง" ด้านล่าง — ใส่ระยะจริงที่รู้ → ระบบ fit `Tx`/`n` และแสดงคอลัมน์ **ระยะประมาณ (ม.)** ของทุกอุปกรณ์ในตาราง
 - **API สำหรับโปรแกรมอื่น** (JSON, อ่านอย่างเดียว, เปิด CORS `*`):
 
 | Method & path | คำอธิบาย |
 |---|---|
-| `GET /api/status` | สถานะล่าสุดทั้งหมด: `ok`, `generated_at`, `scan_interval_s`, `scan_count`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history), `positions`, `position`, `previous_position`, `last_move` (dx, dy, dz, distance_m), `recorded_points`, `compass`, `recorded_observations` |
+| `GET /api/status` | สถานะล่าสุดทั้งหมด: `version`, `ok`, `generated_at`, `scan_interval_s`, `scan_count`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history, distance_m, distance_source), `positions`, `position`, `previous_position`, `last_move` (dx, dy, dz, distance_m), `recorded_points`, `compass`, `calibration`, `recorded_observations` |
 | `GET /api/status?refresh=1` | สั่งสแกนใหม่ทันทีแล้วคืน JSON สถานะ |
-| `GET /api/health` | health check สั้น ๆ (`ok`, `last_scan_age_s`, `stale`, `error`) |
+| `GET /api/health` | health check สั้น ๆ (`ok`, `version`, `last_scan_age_s`, `stale`, `error`) |
 | `GET /api/history` | ประวัติ RSSI ย้อนหลังต่อ BSSID (`series[].history`) |
 | `GET /api/compass` | ดูทิศอ้างอิงที่บันทึกไว้ (`north_offset_deg`, `calibrated`, `calibrated_at`) |
 | `POST /api/compass` | บันทึกทิศอ้างอิงถาวร `{"north_offset_deg":90}` (0=เหนือ, 90=ตะวันออก) → เขียนลง `captures/compass.json` |
+| `GET /api/calibration` | ดูจุดคาลิเบรต + โมเดล `Tx/n` รวม (`model`) + รายอุปกรณ์ (`models`) + ระยะประมาณใน networks |
+| `POST /api/calibration` | บันทึกจุดคาลิเบรต `{"distance_m":1.0,"bssid":"..","note":"hotspot 1m"}` (ถ้าไม่ระบุ bssid ใช้ตัวที่แรงสุด) → refit + คืนสถานะ |
+| `DELETE /api/calibration` | ล้างจุดคาลิเบรตทั้งหมด → คืนสถานะ |
 | `GET /api/stream` | Server-Sent Events (`event: status` + JSON ทุกครั้งที่สแกน, heartbeat ทุก ~10 วิ) |
 | `POST /api/refresh` | สั่งสแกนใหม่ทันที (คืน JSON สถานะ) |
-| `POST /api/position` | ตั้งตำแหน่งโน้ตบุ๊ก `{"x":2,"y":0,"z":1}` → สแกน + append observation + คืนสถานะ |
+| `POST /api/position` | ตั้งตำแหน่งโน้ตบุ๊ก `{"x":2,"y":0,"z":1}` → สแกน + append observation + คืนสถานะ (UI ใช้การคลิกแผนที่ 2D แทน) |
 
 ตัวอย่างเรียกจากโปรแกรมอื่น:
 
@@ -130,6 +135,10 @@ print(status["summary"]["network_count"], status["networks"][0]["ssid"], status[
   "last_move": {"dx": 2.0, "dy": 0.0, "dz": 0.0, "distance_m": 2.0},
   "recorded_points": [{"x": 0.0, "y": 0.0, "z": 1.0}, {"x": 2.0, "y": 0.0, "z": 1.0}],
   "compass": {"north_offset_deg": 0.0, "calibrated": true, "calibrated_at": "2026-12-19T20:01:06+00:00"},
+  "calibration": {"points": [{"bssid": "00:1a:2b:3c:4d:01", "ssid": "HomeNet-2.4G", "distance_m": 2.0,
+                              "signal_pct": 88, "rssi_dbm_est": -56.0, "note": "hotspot 2m"}],
+                  "model": {"tx_dbm": -46.3, "n": 2.8, "rmse_db": 0.0, "calibrated": true,
+                            "fitted": false, "n_points": 1}},
   "recording": true,
   "record_path": "captures\\live_observations.jsonl",
   "recorded_observations": 12
@@ -137,6 +146,18 @@ print(status["summary"]["network_count"], status["networks"][0]["ssid"], status[
 ```
 
 > ค่า `stale: true` หรือ `age > 3×interval` = ข้อมูลค้าง/การสแกนมีปัญหา · ถ้าต้องการให้เครื่องอื่นในวง LAN เรียก API ได้ให้เพิ่ม `--host 0.0.0.0` (ระวัง SSID/BSSID รั่วในวง; ค่าเริ่มต้นเป็น localhost เท่านั้น)
+
+### Calibrate ระยะทางอุปกรณ์ — ใช้มือถือ 1–2 เครื่องเปิด hotspot เป็นตัวอ้างอิง
+
+โน้ตบุ๊กวัดได้แค่ RSSI (%) → แปลงเป็น dBm ประมาณ แล้วใช้โมเดล path-loss `RSSI(d) = Tx − 10·n·log10(d)` เพื่อประมาณ **ระยะห่างจากโน้ตบุ๊กถึงอุปกรณ์แต่ละตัว**:
+
+1. เปิด **hotspot มือถือ** 1 เครื่อง (หรือ **2 เครื่องยิ่งดี** — ไว้เทียบ/คาลิเบรตแยกแต่ละเครื่อง เพราะ Tx ของ hotspot แต่ละรุ่นต่างกัน) ให้โน้ตบุ๊กมองเห็นใน netsh (เชื่อมต่อหรือไม่เชื่อมก็ได้)
+2. วางมือถือห่างจากโน้ตบุ๊กตามระยะที่วัดได้จริง เช่น **1 ม.** → ในหน้าเว็บหัวข้อ `📏 Calibrate ระยะทางอุปกรณ์` เลือกอุปกรณ์ + ใส่ระยะจริง → กด `📏 บันทึกจุดคาลิเบรต` (หรือ `POST /api/calibration`)
+3. ทำซ้ำที่ **2 ม. / 3 ม.** (อย่างน้อย 2 ระยะที่ต่างกัน) → ระบบ fit **Tx (dBm ที่ 1 ม.)** และ **n** (path-loss exponent) ให้อัตโนมัติ + แสดง RMSE; ถ้ามีระยะเดียวจะใช้ `n = 2.8` คงที่แล้วแก้ Tx
+4. ดูคอลัมน์ **ระยะประมาณ (ม.)** ในตารางเครือข่าย: ถ้าอุปกรณ์นั้นมีโมเดลรายเครื่อง (`distance_source: "device"`) จะใช้ก่อน ไม่งั้นใช้โมเดลรวม (`global`); สูตรย้อนกลับ `d = 10^((Tx − RSSI)/(10n))`
+5. ทุกอย่างบันทึกถาวรใน `captures/calibration.json` (เปลี่ยน path ด้วย `--calibration`) — รีสตาร์ตแล้วโหลดกลับมาใช้ต่อ
+
+> ⚠️ ระยะที่ได้เป็น **ค่าประมาณ** — RSSI แกว่งตามคนเดิน/ประตูปิด/ผนัง/ทิศทางเสา และ hotspot มือถืออาจมี Tx ต่างจาก AP อื่น · ใช้ในพื้นที่ของคุณเอง · อย่างน้อยควรคาลิเบรตด้วยมือถือ 1 เครื่องที่ระยะ 1, 2, 3 ม. ในห้องที่จะใช้จริง
 
 ### เข็มทิศอ้างอิง — ตั้งเทียบครั้งเดียว จำถาวร
 
@@ -157,16 +178,17 @@ Start-Process demo\rf_map_3d.html
 py -m unittest discover -s tests -v
 ```
 
-ผลทดสอบบนเครื่องที่พัฒนา: **14 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/stream` + `/api/position` + `/api/compass` ผ่าน, append observations เพิ่มทุกครั้งที่ย้ายตำแหน่ง, ค่าทิศอ้างอิงจำข้ามการรีสตาร์ต) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
+ผลทดสอบบนเครื่องที่พัฒนา: **15 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96–98% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/stream` + `/api/position` + `/api/compass` + `/api/calibration` ผ่าน, append observations เพิ่มทุกครั้งที่คลิก/ย้ายตำแหน่ง, ค่าทิศอ้างอิงและ calibration จำข้ามการรีสตาร์ต) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
 
 ## Commands
 
 ```
+py rf_sonar.py --version
 py rf_sonar.py scan [--input FILE] [--json OUT]
 py rf_sonar.py record --x X [--y Y] [--z Z] [--label NAME] [--input FILE] [--out JSONL]
 py rf_sonar.py simulate [--out JSONL] [--truth JSON] [--seed 7] [--noise 1.4]
 py rf_sonar.py report [OBS_JSONL] [-o HTML] [--truth JSON] [--tx-dbm -55] [--n 2.8] [--title TEXT]
-py rf_sonar.py serve [--host 127.0.0.1] [--port 8765] [--interval 4] [--input FILE] [--obs JSONL] [--record JSONL] [--compass FILE]
+py rf_sonar.py serve [--host 127.0.0.1] [--port 8765] [--interval 4] [--input FILE] [--obs JSONL] [--record JSONL] [--compass FILE] [--calibration FILE]
 ```
 
 `--input FILE` = ไฟล์ข้อความจาก `netsh wlan show networks mode=bssid` (ใช้ทดสอบ/ออฟไลน์; รองรับ label อังกฤษ/ไทย)
@@ -178,7 +200,8 @@ py rf_sonar.py serve [--host 127.0.0.1] [--port 8765] [--interval 4] [--input FI
 3. **เดินเก็บ:** แต่ละจุด `(x, y)` เก็บทุก BSSID ที่เห็นพร้อม `signal_pct`, `rssi_dbm_est`
 4. **ประมาณตำแหน่ง AP:** หา `(cx, cy)` บน grid ที่ทำให้ `Σ (Tx − 10·n·log10(d) − RSSI)²` น้อยสุด (ต้องมี ≥ 3 ตำแหน่งต่างกัน); รายงาน RMSE เป็น dB (ปรับ `--tx-dbm` / `--n` ได้)
 5. **รายงาน 3D:** HTML self-contained — ลากหมุน, ล้อเมาส์ซูม, เลือก AP, ดูแท่งความแรง 3D (x,y = position, z = signal %), จุดสำรวจ, ตำแหน่ง AP ประมาณ (สีชมพู) และ ground truth (สีส้ม, เฉพาะ demo)
-6. **Live server (`serve`):** thread สแกน Wi-Fi ตาม `--interval` → เก็บ state + history ต่อ BSSID → หน้าเว็บ poll `/api/status` ทุก 1.5 วิ (วาด 3D ด้วย canvas ใหม่ทุกเฟรมพร้อม animation) → `--record` เขียน JSONL observation ทุกครั้งที่สแกน (ตำแหน่งจาก `POST /api/position` หรือปุ่มในหน้าเว็บ) → เมื่อจำนวนจุดไม่ซ้ำ ≥ 3 จะคำนวณตำแหน่ง AP ใหม่ให้อัตโนมัติ
+6. **Live server (`serve`):** thread สแกน Wi-Fi ตาม `--interval` → เก็บ state + history ต่อ BSSID → หน้าเว็บ poll `/api/status` ทุก 1.5 วิ (วาด 3D ด้วย canvas ใหม่ทุกเฟรมพร้อม animation) → `--record` เขียน JSONL observation ทุกครั้งที่สแกน (ตำแหน่งจาก **การคลิกแผนที่ 2D** หรือ `POST /api/position`) → เมื่อจำนวนจุดไม่ซ้ำ ≥ 3 จะคำนวณตำแหน่ง AP ใหม่ให้อัตโนมัติ
+7. **Calibrate ระยะทาง (`/api/calibration`):** เก็บจุด `(distance_m, rssi_dbm_est)` → fit `Tx` และ `n` ด้วย linear regression บน `log10(d)` (แยกโมเดลราย BSSID + โมเดลรวม) → คำนวณ `distance_m` ของทุกอุปกรณ์จาก RSSI ล่าสุดแล้วแสดงในตาราง/API
 
 ## ข้อจำกัด / ข้อควรระวัง
 
