@@ -1,7 +1,5 @@
-# local survey data can contain personal SSID/BSSID info
+# local-only files (do not commit)
 /captures/
-/rf_map_3d.html
-*.jsonl
 *.local.json
 
 # python
