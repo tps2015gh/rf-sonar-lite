@@ -1,0 +1,27 @@
+Interface name : Wi-Fi
+There are 2 networks currently visible.
+
+SSID 1 : TestLab-2G
+    Network type            : Infrastructure
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : 00:11:22:33:44:55
+         Signal             : 82%
+         Radio type         : 802.11ac
+         Band               : 2.4 GHz
+         Channel            : 6
+    BSSID 2                 : 00:11:22:33:44:66
+         Signal             : 54%
+         Radio type         : 802.11n
+         Band               : 2.4 GHz
+         Channel            : 11
+
+SSID 2 : Lab-Five-G
+    Network type            : Infrastructure
+    Authentication          : WPA3-Personal
+    Encryption              : CCMP
+    BSSID 1                 : aa:bb:cc:dd:ee:01
+         Signal             : 70%
+         Radio type         : 802.11ac
+         Band               : 5 GHz
+         Channel            : 36

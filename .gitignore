@@ -1,0 +1,10 @@
+# local survey data can contain personal SSID/BSSID info
+/captures/
+/rf_map_3d.html
+*.jsonl
+*.local.json
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
