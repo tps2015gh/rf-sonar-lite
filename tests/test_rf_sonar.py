@@ -4,7 +4,10 @@ import json
 import math
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,6 +146,118 @@ class ReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             rc = rf.main(["report", str(Path(tmp) / "nope.jsonl"), "-o", str(Path(tmp) / "x.html")])
             self.assertEqual(rc, 2)
+
+
+class LiveTests(unittest.TestCase):
+    @staticmethod
+    def _fake_scan():
+        return rf.parse_netsh_networks(SAMPLE.read_text(encoding="utf-8"))
+
+    def test_state_refresh_and_record_appends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp) / "live_obs.jsonl"
+            st = rf.EnvironmentState(self._fake_scan, interval=0.5, obs_path=rec, record_path=rec)
+            s = st.refresh()
+            self.assertTrue(s["ok"])
+            self.assertEqual(s["summary"]["network_count"], 3)
+            self.assertEqual(s["summary"]["ssid_count"], 2)
+            self.assertEqual(s["summary"]["strongest_signal_pct"], 82)
+            self.assertEqual(s["recorded_observations"], 1)
+            self.assertEqual(len(rf.load_observations(rec)), 1)
+
+            st.update_position(2, 0, 1)
+            s = st.refresh()
+            self.assertEqual(s["recorded_observations"], 2)
+            lines = rf.load_observations(rec)
+            self.assertEqual(len(lines), 2)
+            self.assertEqual((lines[1]["x"], lines[1]["y"], lines[1]["z"]), (2.0, 0.0, 1.0))
+            net = [n for n in s["networks"] if n["bssid"] == "00:11:22:33:44:55"][0]
+            self.assertEqual(net["history"], [82, 82])
+            self.assertEqual(net["trend_pct"], 0)
+
+            # moving to a third position triggers position estimation
+            st.update_position(0, 4, 1)
+            s = st.refresh()
+            self.assertGreaterEqual(len(s["positions"]), 1)
+            self.assertTrue(any(p["status"] == "ok" for p in s["positions"].values()))
+
+            self.assertEqual(st.update_position(y=3)["x"], 0.0)
+            self.assertEqual(st.update_position(y=3)["y"], 3.0)
+            with self.assertRaises(ValueError):
+                st.update_position(x="abc")
+
+    def test_http_api_and_dashboard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp) / "obs.jsonl"
+            st = rf.EnvironmentState(self._fake_scan, interval=0.5, obs_path=rec, record_path=rec)
+            srv = rf.make_server(st, "127.0.0.1", 0)
+            port = srv.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            st.start()
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(base + "/api/status", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    data = json.loads(r.read().decode("utf-8"))
+                for key in ("ok", "summary", "networks", "positions", "position",
+                            "recorded_observations", "scan_interval_s"):
+                    self.assertIn(key, data)
+                self.assertGreaterEqual(data["scan_count"], 1)
+                self.assertEqual(len(data["networks"]), 3)
+
+                with urllib.request.urlopen(base + "/api/health", timeout=5) as r:
+                    health = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(health["ok"])
+                self.assertEqual(health["service"], "rf-sonar-live")
+
+                with urllib.request.urlopen(base + "/api/history", timeout=5) as r:
+                    hist = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(hist["series"]), 3)
+
+                with urllib.request.urlopen(base + "/", timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                self.assertIn("<canvas", html)
+                self.assertIn("/api/status", html)
+                self.assertIn("/api/stream", html)
+                self.assertNotIn("https://", html)
+
+                req = urllib.request.Request(
+                    base + "/api/position",
+                    data=json.dumps({"x": 3, "y": 1, "z": 1.2}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    d = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(d["position"]["x"], 3.0)
+                self.assertGreaterEqual(d["recorded_observations"], 2)
+
+                req = urllib.request.Request(base + "/api/refresh", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    d = json.loads(r.read().decode("utf-8"))
+                self.assertGreaterEqual(d["scan_count"], 2)
+
+                req = urllib.request.Request(
+                    base + "/api/position",
+                    data=json.dumps({"x": "abc", "y": 0}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+
+                req = urllib.request.Request(base + "/api/stream",
+                                             headers={"Accept": "text/event-stream"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+                    event_line = r.readline().decode("utf-8").strip()
+                    data_line = r.readline().decode("utf-8").strip()
+                self.assertEqual(event_line, "event: status")
+                self.assertTrue(data_line.startswith("data: {"))
+                self.assertIn("networks", json.loads(data_line[len("data: "):]))
+            finally:
+                st.stop()
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=3)
 
 
 if __name__ == "__main__":

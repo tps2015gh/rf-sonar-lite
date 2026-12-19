@@ -2,9 +2,19 @@
 
 **Wi-Fi RSSI survey + 3D radio-signal map — ไม่ใช่ SONAR/LiDAR จริง**
 
-เครื่องมือ Python (stdlib ล้วน) สำหรับเก็บค่าความแรงสัญญาณ Wi-Fi (`netsh`) ตามจุดที่คุณเดินย้ายโน้ตบุ๊ก ประมาณตำแหน่ง Access Point จากแบบจำลอง log-distance และสร้างรายงาน **HTML 3D แบบ interactive** (ไม่ต้องต่ออินเทอร์เน็ต)
+เครื่องมือ Python (stdlib ล้วน) สำหรับเก็บค่าความแรงสัญญาณ Wi-Fi (`netsh`) ตามจุดที่คุณเดินย้ายโน้ตบุ๊ก ประมาณตำแหน่ง Access Point จากแบบจำลอง log-distance และสร้างรายงาน **HTML 3D แบบ interactive** (ไม่ต้องต่ออินเทอร์เน็ต) — รวมถึง **โหมด Live server**: GUI 3D อัปเดตเรียลไทม์ + **JSON/SSE API** ให้โปรแกรมอื่นตรวจสอบสถานะสิ่งแวดล้อมปัจจุบันได้ และบันทึกข้อมูล 3D (observations) ให้อัตโนมัติเมื่อเดินย้ายโน้ตบุ๊ก
 
 > ⚠️ ความจริงทางฟิสิกส์: Wi-Fi/Bluetooth บนโน้ตบุ๊กทั่วไปให้เพียง **RSSI (ความแรง)** ไม่มี echo/time-of-flight/phase จึงไม่สามารถสร้างภาพ 3D ของกำแพง/เฟอร์นิเจอร์แบบ SONAR ได้ — โปรเจกต์นี้จึงทำ **radio heatmap 3D + ประมาณตำแหน่ง AP** เท่านั้น
+
+## ตัวอย่างหน้าจอ
+
+**Live 3D dashboard (realtime GUI + API)** — ภาพจากข้อมูลทดสอบ `docs/demo_environment.txt` (ไม่ใช้ Wi-Fi จริง):
+
+![Live 3D RF environment dashboard](docs/screenshot-live.png)
+
+**Static 3D survey report** — ภาพจาก `demo/rf_map_3d.html` (ข้อมูล simulate 25 จุด / 3 AP):
+
+![3D RF signal survey report](docs/screenshot-report.png)
 
 ---
 
@@ -27,6 +37,7 @@
 - `record` — บันทึก scan ที่ตำแหน่ง `x, y` (เมตร) ที่คุณกำหนด ลง `captures/observations.jsonl`
 - `simulate` — สร้างข้อมูลเดินสำรวจ 5×5 จุด (AP จำลอง 3 ตัว) ไว้เดโม/ทดสอบ (ไม่ใช้ Wi-Fi จริง)
 - `report` — ประมาณตำแหน่ง AP (log-distance + grid search) และสร้าง **HTML 3D interactive** (`<canvas>`, vanilla JS, ไม่มี external link)
+- `serve` — **Live server (realtime)**: เปิด HTTP server ในเครื่อง มี GUI 3D อัปเดตเองทุกไม่กี่วินาที + API (`/api/status`, `/api/health`, `/api/history`, `/api/stream`) + `--record` append ข้อมูล 3D อัตโนมัติเมื่อเดินย้ายตำแหน่ง
 - `demo/rf_map_3d.html` — ตัวอย่างรายงาน (synthetic: 25 จุด, 3 AP; แสดง estimated vs ground truth)
 
 ---
@@ -53,6 +64,72 @@ py rf_sonar.py report captures/observations.jsonl -o rf_map_3d.html
 
 > จุดที่เก็บจริงจะอยู่ใน `captures/` และถูก ignore ใน git (มี SSID/BSSID ของคุณ) — อย่า commit ข้อมูลจริง
 
+## Live GUI + API (realtime)
+
+เปิดเซิร์ฟเวอร์ในเครื่อง (bind `127.0.0.1` เท่านั้นโดยค่าเริ่มต้น) — หน้าเว็บ 3D อัปเดตอัตโนมัติทุก ~1.5 วิ และสแกน Wi-Fi ใหม่ทุก `--interval` วินาที:
+
+```powershell
+# รันจริง: สแกน Wi-Fi ทุก 4 วิ + append observations (3D data) ทุกครั้งที่สแกน
+py rf_sonar.py serve --interval 4 --record captures\live_observations.jsonl
+# แล้วเปิดเบราว์เซอร์: http://127.0.0.1:8765/
+
+# ลองเดโมด้วยข้อมูลทดสอบ (ไม่ใช้ Wi-Fi จริง — ใช้ทำ screenshot ด้านบน)
+py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt
+```
+
+- **Realtime GUI:** หน้าเว็บ `${host}/` เป็น HTML self-contained (vanilla JS `<canvas>`) — หมุน 3D อัตโนมัติ/ลากหมุน/ซูมได้, แท่ง 3D สูงตามความแรง, สีตามระดับสัญญาณ, เส้นสแกนเรดาร์, การ์ดสรุป, ตารางเครือข่ายพร้อม sparkline ประวัติ RSSI, ชี้ที่แท่งเพื่อดูรายละเอียด
+- **เดินย้ายโน้ตบุ๊ก → ข้อมูล 3D เพิ่มเอง:** ในหน้าเว็บช่อง **x / y / z (เมตร)** + ปุ่ม `📍 ตั้งตำแหน่ง + สแกน` หรือ `➡ เดิน +2 ม. (x)` (หรือ `POST /api/position`) — ระบบจะสแกนแล้ว **append observation `(x, y, z, samples)` ลงไฟล์ `--record` ให้อัตโนมัติ** ทุกครั้ง (แม้อยู่จุดเดิมก็บันทึกเพิ่ม); พอมี **≥ 3 จุดที่ต่างกัน** จะประมาณตำแหน่ง AP `(x, y)` ให้เองในตาราง (โน้ตบุ๊กไม่มี GPS จึงกำหนดระยะเดินเองเป็นเมตร)
+- **API สำหรับโปรแกรมอื่น** (JSON, อ่านอย่างเดียว, เปิด CORS `*`):
+
+| Method & path | คำอธิบาย |
+|---|---|
+| `GET /api/status` | สถานะล่าสุดทั้งหมด: `ok`, `generated_at`, `scan_interval_s`, `scan_count`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history), `positions`, `position`, `recorded_observations` |
+| `GET /api/status?refresh=1` | สั่งสแกนใหม่ทันทีแล้วคืน JSON สถานะ |
+| `GET /api/health` | health check สั้น ๆ (`ok`, `last_scan_age_s`, `stale`, `error`) |
+| `GET /api/history` | ประวัติ RSSI ย้อนหลังต่อ BSSID (`series[].history`) |
+| `GET /api/stream` | Server-Sent Events (`event: status` + JSON ทุกครั้งที่สแกน, heartbeat ทุก ~10 วิ) |
+| `POST /api/refresh` | สั่งสแกนใหม่ทันที (คืน JSON สถานะ) |
+| `POST /api/position` | ตั้งตำแหน่งโน้ตบุ๊ก `{"x":2,"y":0,"z":1}` → สแกน + append observation + คืนสถานะ |
+
+ตัวอย่างเรียกจากโปรแกรมอื่น:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8765/api/status | ConvertTo-Json -Depth 6
+Invoke-RestMethod http://127.0.0.1:8765/api/position -Method Post -ContentType 'application/json' -Body '{"x":2,"y":0,"z":1}'
+```
+
+```python
+import urllib.request, json
+status = json.load(urllib.request.urlopen("http://127.0.0.1:8765/api/status"))
+print(status["summary"]["network_count"], status["networks"][0]["ssid"], status["networks"][0]["signal_pct"])
+```
+
+ตัวอย่าง JSON (`GET /api/status`):
+
+```json
+{
+  "ok": true,
+  "service": "rf-sonar-live",
+  "scan_interval_s": 4.0,
+  "scan_count": 7,
+  "last_scan_age_s": 1.2,
+  "stale": false,
+  "summary": {"network_count": 5, "ssid_count": 4, "strongest_ssid": "HomeNet-2.4G",
+              "strongest_signal_pct": 88, "strongest_rssi_dbm_est": -56.0, "avg_signal_pct": 53.0,
+              "bands": {"2.4GHz": 3, "5GHz": 2}},
+  "networks": [{"ssid": "HomeNet-2.4G", "bssid": "00:1a:2b:3c:4d:01", "signal_pct": 88,
+                "rssi_dbm_est": -56.0, "channel": 6, "band": "2.4GHz", "radio": "802.11n",
+                "trend_pct": 0, "history": [88, 88, 88]}],
+  "positions": {"00:1a:2b:3c:4d:01": {"status": "ok", "x": 1.0, "y": 1.0, "rmse_db": 1.2, "n_samples": 9}},
+  "position": {"x": 2.0, "y": 0.0, "z": 1.0, "label": ""},
+  "recording": true,
+  "record_path": "captures\\live_observations.jsonl",
+  "recorded_observations": 12
+}
+```
+
+> ค่า `stale: true` หรือ `age > 3×interval` = ข้อมูลค้าง/การสแกนมีปัญหา · ถ้าต้องการให้เครื่องอื่นในวง LAN เรียก API ได้ให้เพิ่ม `--host 0.0.0.0` (ระวัง SSID/BSSID รั่วในวง; ค่าเริ่มต้นเป็น localhost เท่านั้น)
+
 ## Demo / tests (ไม่ต้องใช้ Wi-Fi จริง)
 
 ```powershell
@@ -63,7 +140,7 @@ Start-Process demo\rf_map_3d.html
 py -m unittest discover -s tests -v
 ```
 
-ผลทดสอบบนเครื่องที่พัฒนา: **11 tests OK** · live scan เห็น hotspot Wi-Fi จริง (RSSI ~ −53.5 dBm) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
+ผลทดสอบบนเครื่องที่พัฒนา: **13 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/stream` + `/api/position` ผ่าน, append observations เพิ่มทุกครั้งที่ย้ายตำแหน่ง) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
 
 ## Commands
 
@@ -72,6 +149,7 @@ py rf_sonar.py scan [--input FILE] [--json OUT]
 py rf_sonar.py record --x X [--y Y] [--z Z] [--label NAME] [--input FILE] [--out JSONL]
 py rf_sonar.py simulate [--out JSONL] [--truth JSON] [--seed 7] [--noise 1.4]
 py rf_sonar.py report [OBS_JSONL] [-o HTML] [--truth JSON] [--tx-dbm -55] [--n 2.8] [--title TEXT]
+py rf_sonar.py serve [--host 127.0.0.1] [--port 8765] [--interval 4] [--input FILE] [--obs JSONL] [--record JSONL]
 ```
 
 `--input FILE` = ไฟล์ข้อความจาก `netsh wlan show networks mode=bssid` (ใช้ทดสอบ/ออฟไลน์; รองรับ label อังกฤษ/ไทย)
@@ -83,6 +161,7 @@ py rf_sonar.py report [OBS_JSONL] [-o HTML] [--truth JSON] [--tx-dbm -55] [--n 2
 3. **เดินเก็บ:** แต่ละจุด `(x, y)` เก็บทุก BSSID ที่เห็นพร้อม `signal_pct`, `rssi_dbm_est`
 4. **ประมาณตำแหน่ง AP:** หา `(cx, cy)` บน grid ที่ทำให้ `Σ (Tx − 10·n·log10(d) − RSSI)²` น้อยสุด (ต้องมี ≥ 3 ตำแหน่งต่างกัน); รายงาน RMSE เป็น dB (ปรับ `--tx-dbm` / `--n` ได้)
 5. **รายงาน 3D:** HTML self-contained — ลากหมุน, ล้อเมาส์ซูม, เลือก AP, ดูแท่งความแรง 3D (x,y = position, z = signal %), จุดสำรวจ, ตำแหน่ง AP ประมาณ (สีชมพู) และ ground truth (สีส้ม, เฉพาะ demo)
+6. **Live server (`serve`):** thread สแกน Wi-Fi ตาม `--interval` → เก็บ state + history ต่อ BSSID → หน้าเว็บ poll `/api/status` ทุก 1.5 วิ (วาด 3D ด้วย canvas ใหม่ทุกเฟรมพร้อม animation) → `--record` เขียน JSONL observation ทุกครั้งที่สแกน (ตำแหน่งจาก `POST /api/position` หรือปุ่มในหน้าเว็บ) → เมื่อจำนวนจุดไม่ซ้ำ ≥ 3 จะคำนวณตำแหน่ง AP ใหม่ให้อัตโนมัติ
 
 ## ข้อจำกัด / ข้อควรระวัง
 

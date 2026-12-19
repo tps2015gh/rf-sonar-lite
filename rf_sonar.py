@@ -24,7 +24,11 @@ import random
 import re
 import subprocess
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 DEFAULT_TX_DBM = -55.0      # approx dBm at 1 m (in this tool's percent->dBm scale)
 DEFAULT_PATH_LOSS_N = 2.8   # path-loss exponent (2 = free space, 3-4 indoors)
@@ -591,6 +595,957 @@ def write_report(obs_path: Path, out_path: Path, truth_path: Path | None = None,
     return out_path, estimates
 
 
+# --------------------------------------------------------------------------- live state + HTTP API
+def summarize_networks(networks):
+    """Small summary block for dashboards / API consumers."""
+    pcts = [n["signal_pct"] for n in networks if n.get("signal_pct") is not None]
+    bands = {}
+    for n in networks:
+        b = n.get("band") or "unknown"
+        bands[b] = bands.get(b, 0) + 1
+    strongest = None
+    if networks:
+        strongest = max(networks, key=lambda n: n.get("signal_pct") if n.get("signal_pct") is not None else -1)
+    return {
+        "network_count": len(networks),
+        "ssid_count": len({n.get("ssid") for n in networks}),
+        "strongest_ssid": strongest.get("ssid") if strongest else None,
+        "strongest_bssid": strongest.get("bssid") if strongest else None,
+        "strongest_signal_pct": strongest.get("signal_pct") if strongest else None,
+        "strongest_rssi_dbm_est": strongest.get("rssi_dbm_est") if strongest else None,
+        "avg_signal_pct": round(sum(pcts) / len(pcts), 1) if pcts else None,
+        "min_signal_pct": min(pcts) if pcts else None,
+        "max_signal_pct": max(pcts) if pcts else None,
+        "bands": bands,
+    }
+
+
+class EnvironmentState:
+    """Thread-safe live Wi-Fi environment state (latest scan, history, 3D data)."""
+
+    def __init__(self, scan_fn, interval: float = 4.0, obs_path: Path | None = None,
+                 record_path: Path | None = None, tx_dbm: float = DEFAULT_TX_DBM,
+                 path_loss_n: float = DEFAULT_PATH_LOSS_N, history_len: int = 60):
+        self.scan_fn = scan_fn
+        self.interval = max(0.5, float(interval))
+        self.obs_path = obs_path
+        self.record_path = record_path
+        self.tx_dbm = tx_dbm
+        self.path_loss_n = path_loss_n
+        self.history_len = max(2, int(history_len))
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = threading.Event()
+        self._thread = None
+        self.started_at = time.time()
+        self.seq = 0
+        self.scan_count = 0
+        self.last_scan_epoch = None
+        self.last_scan_iso = None
+        self.last_error = None
+        self.networks = []
+        self.summary = summarize_networks([])
+        self._history = {}
+        self.positions = {}
+        self.obs_count = 0
+        self.record_count = 0
+        self.position = {"x": 0.0, "y": 0.0, "z": 1.0, "label": ""}
+        self._obs_sig = None
+        self._est_sig = None
+
+    # ---- positions / recording
+    def update_position(self, x=None, y=None, z=None, label=None):
+        with self._lock:
+            try:
+                xv = float(self.position["x"] if x is None else x)
+                yv = float(self.position["y"] if y is None else y)
+                zv = float(self.position["z"] if z is None else z)
+            except (TypeError, ValueError):
+                raise ValueError("x, y, z must be numbers (metres)")
+            if not all(math.isfinite(v) for v in (xv, yv, zv)):
+                raise ValueError("x, y, z must be finite numbers")
+            self.position.update({"x": round(xv, 3), "y": round(yv, 3), "z": round(zv, 3)})
+            if label is not None:
+                self.position["label"] = str(label)[:80]
+            return dict(self.position)
+
+    def _load_positions_locked(self, now):
+        if self.obs_path is None:
+            return
+        try:
+            st = self.obs_path.stat()
+        except OSError:
+            self._obs_sig = None
+            self._est_sig = None
+            self.positions = {}
+            return
+        sig_file = (st.st_mtime_ns, st.st_size)
+        if sig_file == self._obs_sig:
+            return
+        self._obs_sig = sig_file
+        try:
+            obs = load_observations(self.obs_path)
+            self.obs_count = len(obs)
+            pos_sig = frozenset((round(float(o.get("x", 0)), 2), round(float(o.get("y", 0)), 2)) for o in obs)
+            if pos_sig != self._est_sig:
+                estimates = estimate_ap_positions(obs, tx_dbm=self.tx_dbm, path_loss_n=self.path_loss_n)
+                self.positions = {
+                    a["bssid"]: {k: a.get(k) for k in (
+                        "bssid", "ssid", "status", "x", "y", "rmse_db", "n_samples",
+                        "n_positions", "best_pct", "reason")}
+                    for a in estimates
+                }
+                self._est_sig = pos_sig
+        except Exception:  # noqa: BLE001 - keep last good estimates
+            pass
+
+    # ---- scanning
+    def refresh(self):
+        error = None
+        entries = []
+        try:
+            entries = list(self.scan_fn() or [])
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+        with self._cond:
+            now = time.time()
+            if error is None:
+                nets = []
+                for e in entries:
+                    bssid = e.get("bssid")
+                    if not bssid:
+                        continue
+                    pct = e.get("signal_pct")
+                    hist = self._history.setdefault(bssid, [])
+                    prev = hist[-1] if hist else None
+                    if pct is not None:
+                        pct = int(pct)
+                        hist.append(pct)
+                        if len(hist) > self.history_len:
+                            del hist[:-self.history_len]
+                    nets.append({
+                        "ssid": e.get("ssid") or "(hidden)",
+                        "bssid": bssid,
+                        "signal_pct": pct,
+                        "rssi_dbm_est": e.get("rssi_dbm_est"),
+                        "channel": e.get("channel"),
+                        "band": e.get("band") or "",
+                        "radio": e.get("radio") or "",
+                        "trend_pct": (pct - prev) if (pct is not None and prev is not None) else None,
+                        "history": list(hist),
+                    })
+                self.networks = nets
+                self.summary = summarize_networks(nets)
+                self.scan_count += 1
+                self.last_scan_epoch = now
+                self.last_scan_iso = dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(timespec="seconds")
+                self.last_error = None
+                if self.record_path is not None and entries:
+                    pos = self.position
+                    try:
+                        append_observation(self.record_path, pos["x"], pos["y"], pos["z"], entries,
+                                           label=pos.get("label", ""), simulated=False)
+                        self.record_count += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self.last_error = f"record failed: {exc}"
+                self._load_positions_locked(now)
+            else:
+                self.last_error = error
+            self.seq += 1
+            self._cond.notify_all()
+        return self.status()
+
+    def status(self):
+        with self._lock:
+            now = time.time()
+            age = round(now - self.last_scan_epoch, 2) if self.last_scan_epoch else None
+            stale = age is None or age > max(self.interval * 3.0, 12.0)
+            nets = []
+            for n in self.networks:
+                item = dict(n)
+                item["history"] = list(n.get("history", []))
+                nets.append(item)
+            return {
+                "ok": self.last_error is None and self.last_scan_epoch is not None,
+                "service": "rf-sonar-live",
+                "version": "1.1.0",
+                "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "scan_interval_s": self.interval,
+                "scan_count": self.scan_count,
+                "uptime_s": round(now - self.started_at, 1),
+                "last_scan_at": self.last_scan_iso,
+                "last_scan_age_s": age,
+                "stale": bool(stale),
+                "error": self.last_error,
+                "summary": dict(self.summary),
+                "networks": nets,
+                "positions": dict(self.positions),
+                "observation_points": self.obs_count,
+                "recording": self.record_path is not None,
+                "record_path": str(self.record_path) if self.record_path is not None else None,
+                "recorded_observations": self.record_count,
+                "position": dict(self.position),
+                "note": ("Wi-Fi RSSI survey (not SONAR/LiDAR): signal %/dBm are estimates; "
+                         "AP positions need >=3 survey points and assume a log-distance model."),
+            }
+
+    def wait_for_update(self, last_seq, timeout: float = 15.0):
+        with self._cond:
+            self._cond.wait_for(lambda: self.seq != last_seq or self._stop.is_set(), timeout=timeout)
+            return self.seq
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.refresh()
+            self._stop.wait(self.interval)
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="rf-scan-loop", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread:
+            self._thread.join(timeout=3)
+            self._thread = None
+
+
+# --------------------------------------------------------------------------- live dashboard (HTML/JS)
+LIVE_CSS = r"""
+.hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}
+.hdr-status{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.hdr h1 .live{display:inline-block;padding:1px 10px;border-radius:999px;background:rgba(72,213,151,.16);color:var(--good);font-size:.62em;vertical-align:middle;letter-spacing:.8px}
+.pill.live{background:rgba(72,213,151,.18);color:var(--good)}
+.pill.live::before{content:'';display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--good);margin-right:6px;animation:rfpulse 1.2s infinite}
+@keyframes rfpulse{0%,100%{opacity:1}50%{opacity:.25}}
+.pill.stale{background:rgba(255,196,107,.16);color:var(--warn)}
+.pill.err{background:rgba(255,107,122,.18);color:var(--bad)}
+.cards.live-cards{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.apinfo{margin-top:8px;font-size:13px;color:#dce9ff;min-height:22px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 11px}
+.spark{vertical-align:middle}
+.trend.up{color:var(--good)} .trend.down{color:var(--bad)} .trend.flat{color:var(--muted)}
+.posrow{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin:4px 0 10px}
+.posrow label{display:flex;flex-direction:column;font-size:12px;color:var(--muted);gap:3px}
+.posrow input{width:88px;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit}
+.posinfo{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 11px;font-size:12.5px;color:#dce9ff}
+button:disabled{opacity:.55;cursor:wait}
+"""
+
+LIVE_HTML = r"""<!doctype html>
+<html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RF Environment LIVE — 3D status (Wi-Fi RSSI)</title>
+<style>__CSS__</style></head><body><div class="wrap">
+<header class="hdr">
+  <div>
+    <h1>RF Environment — LIVE 3D status</h1>
+    <div class="sub">สถานะคลื่น Wi-Fi รอบตัวโน้ตบุ๊กแบบเรียลไทม์ · สแกนทุก <b id="scanEvery">__SCAN_INTERVAL__</b> วินาที · <span id="meta">กำลังเชื่อมต่อ…</span></div>
+  </div>
+  <div class="hdr-status">
+    <span id="pill" class="pill warn">CONNECTING</span>
+    <button id="refreshBtn" type="button">⟳ สแกนเดี๋ยวนี้</button>
+  </div>
+</header>
+
+<div class="callout warn"><b>อ่านก่อน:</b> นี่คือการสำรวจ <b>Wi-Fi RSSI</b> (ความแรงสัญญาณที่การ์ดรายงาน) ไม่ใช่ SONAR/LiDAR — ไม่มี echo/time-of-flight จึงไม่เห็นกำแพง/เฟอร์นิเจอร์เป็น 3D · ภาพ 3D แสดงความแรงและทิศเชิงสัญญาณของ AP รอบตัว (พร้อมประวัติ RSSI ที่สะสมไว้) · ย้ายโน้ตบุ๊กแล้วกำหนดตำแหน่ง (x, y) ด้านล่าง ระบบจะ append ข้อมูล 3D ลงไฟล์ observations ให้อัตโนมัติ</div>
+
+<div class="cards live-cards" id="cards"></div>
+
+<div class="viewer">
+  <div class="controls">
+    <button id="resetView" type="button">↺ รีเซ็ตมุมมอง</button>
+    <label class="small"><input type="checkbox" id="autoRotate" checked> หมุนอัตโนมัติ</label>
+    <label class="small"><input type="checkbox" id="sweepChk" checked> เส้นสแกนเรดาร์</label>
+    <span class="small muted">ลากเพื่อหมุน · ล้อเมาส์เพื่อซูม · ชี้ที่แท่งเพื่อดูรายละเอียด</span>
+  </div>
+  <div class="canvasbox"><canvas id="scene"></canvas></div>
+  <div id="apInfo" class="apinfo">ชี้ที่แท่งสัญญาณเพื่อดูรายละเอียด</div>
+  <div class="legend">
+    <span><span class="dot" style="background:#48d597"></span>≥ 75% (แรงมาก)</span>
+    <span><span class="dot" style="background:#b8d563"></span>60–74%</span>
+    <span><span class="dot" style="background:#ffc46b"></span>40–59%</span>
+    <span><span class="dot" style="background:#ff6b7a"></span>&lt; 40% (อ่อน)</span>
+    <span class="muted">แท่งสูง = แรง · อยู่ใกล้วงใน = แรงกว่า (ระยะเชิงสัญญาณ)</span>
+  </div>
+</div>
+
+<section class="panel">
+  <h2>เดินสำรวจ: กำหนดตำแหน่งโน้ตบุ๊ก (append 3D data อัตโนมัติ)</h2>
+  <div class="posrow">
+    <label>x (เมตร)<input id="posX" type="number" step="0.5" value="0"></label>
+    <label>y (เมตร)<input id="posY" type="number" step="0.5" value="0"></label>
+    <label>z (เมตร)<input id="posZ" type="number" step="0.1" value="1"></label>
+    <button id="setPos" type="button">📍 ตั้งตำแหน่ง + สแกน</button>
+    <button id="stepBtn" type="button">➡ เดิน +2 ม. (x)</button>
+  </div>
+  <div class="posinfo" id="posInfo">—</div>
+  <p class="small muted" style="margin-bottom:0">โน้ตบุ๊กไม่มี GPS — คุณกำหนดระยะเดินเองเป็นเมตร (สมมติฐานพื้นราบ) ทุกครั้งที่ย้ายตำแหน่งแล้วกดตั้งตำแหน่ง ระบบสแกน Wi-Fi แล้ว <b>append ข้อมูลจุดนั้นลงไฟล์ observations (3D data) ให้เอง</b> · เมื่อมี ≥ 3 จุดต่างกัน จะประมาณตำแหน่ง AP (x, y) จากแบบจำลอง log-distance · ไฟล์ observations อาจมี SSID/BSSID แนะนำเก็บเป็นส่วนตัว (ignored ใน git)</p>
+</section>
+
+<section class="panel">
+  <h2>เครือข่ายที่ตรวจพบตอนนี้ (<span id="netCount">0</span>)</h2>
+  <div class="tblwrap"><table>
+    <thead><tr><th>SSID</th><th>BSSID</th><th class="num">Signal %</th><th class="num">~dBm</th><th class="num">Ch</th><th>Band</th><th>Radio</th><th>Trend</th><th>ประวัติ</th><th>ตำแหน่งประมาณ (x, y) m</th></tr></thead>
+    <tbody id="netBody"><tr><td colspan="10" class="muted">กำลังโหลด…</td></tr></tbody>
+  </table></div>
+  <p class="small muted" style="margin-bottom:0">Trend = ผลต่าง signal % จากสแกนก่อนหน้า (▲ ดีขึ้น / ▼ ลดลง / ▬ คงที่) · ประวัติ = sparkline ค่า RSSI ย้อนหลังล่าสุด · ตำแหน่งประมาณจะแสดงเมื่อมีข้อมูล observations ≥ 3 จุดที่ต่างกัน</p>
+</section>
+
+<section class="panel">
+  <h2>API ให้โปรแกรมอื่นตรวจสอบสถานะปัจจุบัน</h2>
+  <p class="small muted">เรียกผ่าน HTTP ได้จากทุกภาษา/เครื่องมือ (JSON · อ่านอย่างเดียว; เปิด CORS <code>*</code>) — เหมาะกับสคริปต์/แดชบอร์ด/MQTT bridge:</p>
+  <pre>GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/status         # สถานะล่าสุดทั้งหมด (networks, summary, positions, age)
+GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/status?refresh=1 # สั่งสแกนใหม่ทันทีแล้วคืน JSON
+GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/health         # health check สั้น ๆ (ok, last_scan_age_s, stale)
+GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/history        # ประวัติ RSSI ย้อนหลังต่อ BSSID
+GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/stream         # Server-Sent Events (push ทุกครั้งที่สแกน)
+POST http://<span id="apiHost">127.0.0.1:8765</span>/api/refresh        # สั่งสแกนใหม่ทันที (คืน JSON สถานะ)
+POST http://<span id="apiHost">127.0.0.1:8765</span>/api/position       # {"x":2,"y":0,"z":1} ตั้งตำแหน่ง+สแกน+บันทึก</pre>
+</section>
+
+<footer>rf-sonar-lite v1.1 · live RF environment dashboard (Wi-Fi RSSI survey — not acoustic sonar/LiDAR) · self-contained, no external requests · <span id="footTime"></span></footer>
+</div>
+<script>__JS__</script></body></html>
+"""
+
+LIVE_JS = r"""
+(function(){
+  const POLL_MS = 1500;
+  const KMAX = 6.2;
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d');
+  const infoEl = document.getElementById('apInfo');
+  const pill = document.getElementById('pill');
+  const meta = document.getElementById('meta');
+  const cardsEl = document.getElementById('cards');
+  const tbody = document.getElementById('netBody');
+  const netCount = document.getElementById('netCount');
+  const scanEvery = document.getElementById('scanEvery');
+  const autoRotateEl = document.getElementById('autoRotate');
+  const sweepEl = document.getElementById('sweepChk');
+  const apiHost = document.getElementById('apiHost');
+  const posX = document.getElementById('posX');
+  const posY = document.getElementById('posY');
+  const posZ = document.getElementById('posZ');
+  const posInfo = document.getElementById('posInfo');
+  const setPosBtn = document.getElementById('setPos');
+  const stepBtn = document.getElementById('stepBtn');
+  const refreshBtn = document.getElementById('refreshBtn');
+  const resetBtn = document.getElementById('resetView');
+  const footTime = document.getElementById('footTime');
+  apiHost.textContent = location.host || '127.0.0.1:8765';
+
+  let W = 0, H = 520, zoomFit = 50, zoomScale = 1;
+  let yaw = 0.6, elev = 0.92;
+  let dragging = false, lx = 0, ly = 0;
+  const state = { data: null, error: null, nodes: {}, hover: null, tops: [], sweep: 0, fetching: false, posInit: false, lastOk: 0 };
+
+  function resize(){
+    const w = Math.max(460, canvas.parentElement.clientWidth || 800);
+    const h = 520;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    canvas.style.height = h + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    W = w; H = h;
+    zoomFit = Math.max(26, Math.min(62, W / (2 * KMAX * 1.12)));
+  }
+
+  function hashAngle(bssid){
+    let h = 2166136261;
+    for (let i = 0; i < bssid.length; i++){ h ^= bssid.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return ((h >>> 0) % 3600) / 3600 * Math.PI * 2;
+  }
+  function colorFor(pct){
+    if (pct >= 75) return '#48d597';
+    if (pct >= 60) return '#b8d563';
+    if (pct >= 40) return '#ffc46b';
+    return '#ff6b7a';
+  }
+  function fmtAge(sec){
+    if (sec == null) return '—';
+    if (sec < 2) return 'เมื่อสักครู่';
+    if (sec < 90) return Math.round(sec) + ' วิ ที่แล้ว';
+    return Math.round(sec / 60) + ' นาที ที่แล้ว';
+  }
+  function fmtUp(sec){
+    sec = Math.max(0, Math.round(sec || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (h) return h + ' ชม. ' + m + ' นาที';
+    if (m) return m + ' นาที ' + s + ' วิ';
+    return s + ' วิ';
+  }
+
+  function syncNodes(d){
+    const nets = (d && d.networks) ? d.networks : [];
+    const seen = {};
+    nets.forEach(function(n){
+      const pct = (n.signal_pct == null) ? 0 : n.signal_pct;
+      const ang = hashAngle(n.bssid || '');
+      const r = 1.25 + (100 - pct) / 100 * (KMAX - 1.25);
+      const tx = Math.cos(ang) * r, ty = Math.sin(ang) * r, th = Math.max(0.2, pct / 100 * 3.4);
+      seen[n.bssid] = true;
+      let nd = state.nodes[n.bssid];
+      if (!nd) { nd = { x: tx, y: ty, h: th, pct: pct }; state.nodes[n.bssid] = nd; }
+      nd.tx = tx; nd.ty = ty; nd.th = th; nd.tp = pct; nd.net = n;
+    });
+    Object.keys(state.nodes).forEach(function(k){ if (!seen[k]) delete state.nodes[k]; });
+  }
+
+  function draw(){
+    if (!W) resize();
+    ctx.clearRect(0, 0, W, H);
+    if (autoRotateEl.checked && !dragging) yaw += 0.0032;
+    const zm = zoomFit * zoomScale;
+    function project(x, y, z){
+      const c = Math.cos(yaw), s = Math.sin(yaw);
+      const rx = x * c - y * s, ry = x * s + y * c;
+      const ce = Math.cos(elev), se = Math.sin(elev);
+      return [W / 2 + zm * rx, H / 2 + 60 - zm * (z * ce + ry * se), ry];
+    }
+    // ground rings + spokes
+    for (let k = 1; k <= 4; k++){
+      const r = KMAX * k / 4;
+      ctx.beginPath();
+      for (let i = 0; i <= 72; i++){
+        const a = i / 72 * Math.PI * 2;
+        const p = project(Math.cos(a) * r, Math.sin(a) * r, 0);
+        if (i === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]);
+      }
+      ctx.strokeStyle = (k === 4) ? 'rgba(120,150,200,0.34)' : 'rgba(120,150,200,0.15)';
+      ctx.lineWidth = (k === 4) ? 1.4 : 1;
+      ctx.stroke();
+    }
+    for (let i = 0; i < 12; i++){
+      const a = i / 12 * Math.PI * 2;
+      const p0 = project(Math.cos(a) * 0.3, Math.sin(a) * 0.3, 0);
+      const p1 = project(Math.cos(a) * KMAX, Math.sin(a) * KMAX, 0);
+      ctx.strokeStyle = 'rgba(120,150,200,0.10)';
+      ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+    }
+    // radar sweep line
+    if (sweepEl.checked){
+      state.sweep += 0.022;
+      const a = state.sweep;
+      const p0 = project(0, 0, 0.04);
+      const p1 = project(Math.cos(a) * KMAX, Math.sin(a) * KMAX, 0.04);
+      const grad = ctx.createLinearGradient(p0[0], p0[1], p1[0], p1[1]);
+      grad.addColorStop(0, 'rgba(87,182,255,0.0)');
+      grad.addColorStop(1, 'rgba(87,182,255,0.8)');
+      ctx.strokeStyle = grad; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+    }
+    // center marker (laptop)
+    const c0 = project(0, 0, 0), c1 = project(0, 0, 0.45);
+    ctx.strokeStyle = 'rgba(87,182,255,0.75)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(c0[0], c0[1]); ctx.lineTo(c1[0], c1[1]); ctx.stroke();
+    ctx.fillStyle = '#57b6ff'; ctx.beginPath(); ctx.arc(c1[0], c1[1], 4, 0, Math.PI * 2); ctx.fill();
+    ctx.font = '11.5px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(180,205,240,0.85)';
+    ctx.fillText('โน้ตบุ๊ก (ศูนย์กลาง)', c1[0] + 8, c1[1] + 4);
+
+    // bars (smoothly animated)
+    const list = [];
+    Object.keys(state.nodes).forEach(function(k){
+      const nd = state.nodes[k];
+      nd.x += (nd.tx - nd.x) * 0.16; nd.y += (nd.ty - nd.y) * 0.16;
+      nd.h += (nd.th - nd.h) * 0.16; nd.pct += (nd.tp - nd.pct) * 0.16;
+      const base = project(nd.x, nd.y, 0);
+      list.push({ nd: nd, base: base });
+    });
+    list.sort(function(a, b){ return a.base[1] - b.base[1]; });
+    state.tops = [];
+    list.forEach(function(item){
+      const nd = item.nd, base = item.base;
+      const top = project(nd.x, nd.y, nd.h);
+      const col = colorFor(nd.pct);
+      const hovered = state.hover === nd.net.bssid;
+      // ground glow
+      ctx.beginPath(); ctx.ellipse(base[0], base[1], hovered ? 12 : 8, hovered ? 5 : 3.5, 0, 0, Math.PI * 2);
+      ctx.fillStyle = col + (hovered ? '55' : '2e'); ctx.fill();
+      // bar
+      const grad = ctx.createLinearGradient(base[0], base[1], top[0], top[1]);
+      grad.addColorStop(0, 'rgba(120,150,200,0.12)');
+      grad.addColorStop(0.35, col + '66');
+      grad.addColorStop(1, col);
+      ctx.strokeStyle = grad; ctx.lineWidth = hovered ? 12 : 9; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(base[0], base[1]); ctx.lineTo(top[0], top[1]); ctx.stroke();
+      if (hovered){
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(base[0], base[1]); ctx.lineTo(top[0], top[1]); ctx.stroke();
+      }
+      // glow dot
+      ctx.beginPath(); ctx.arc(top[0], top[1], hovered ? 12 : 10, 0, Math.PI * 2); ctx.fillStyle = col + '26'; ctx.fill();
+      ctx.beginPath(); ctx.arc(top[0], top[1], hovered ? 6.5 : 5.2, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill();
+      // label
+      ctx.font = 'bold 12.5px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+      ctx.textAlign = 'left'; ctx.fillStyle = '#e8edf7';
+      ctx.fillText((nd.net.ssid || '(hidden)') + '  ' + Math.round(nd.pct) + '%', top[0] + 11, top[1] - 5);
+      state.tops.push({ bssid: nd.net.bssid, x: top[0], y: top[1] });
+    });
+    ctx.font = '11.5px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(154,168,194,0.9)';
+    ctx.fillText('วงใน = แรงกว่า · วงนอก = อ่อน (ระยะเชิงสัญญาณ ไม่ใช่ระยะจริง)', 14, H - 14);
+  }
+
+  function loop(){ draw(); window.requestAnimationFrame(loop); }
+
+  function mkCard(label, value, foot, cls, small){
+    const el = document.createElement('div');
+    el.className = 'card' + (cls ? ' ' + cls : '');
+    const l = document.createElement('div'); l.className = 'label'; l.textContent = label;
+    const v = document.createElement('div'); v.className = 'value'; v.textContent = value;
+    if (small) v.style.fontSize = '15px';
+    const f = document.createElement('div'); f.className = 'foot'; f.textContent = foot || '';
+    el.appendChild(l); el.appendChild(v); el.appendChild(f);
+    return el;
+  }
+
+  function sparkline(hist){
+    const ns = 'http://www.w3.org/2000/svg';
+    const vals = (hist || []).slice(-24);
+    if (vals.length < 2) return document.createTextNode('—');
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '66'); svg.setAttribute('height', '18'); svg.setAttribute('class', 'spark');
+    const mn = Math.min.apply(null, vals), mx = Math.max.apply(null, vals);
+    const span = Math.max(1, mx - mn);
+    const pts = vals.map(function(v, i){
+      const x = 2 + i * 62 / (vals.length - 1);
+      const y = 16 - (v - mn) / span * 13;
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    const pl = document.createElementNS(ns, 'polyline');
+    pl.setAttribute('points', pts);
+    pl.setAttribute('fill', 'none');
+    pl.setAttribute('stroke', colorFor(vals[vals.length - 1]));
+    pl.setAttribute('stroke-width', '1.6');
+    pl.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(pl);
+    return svg;
+  }
+
+  function renderCards(d){
+    const s = d.summary || {};
+    cardsEl.textContent = '';
+    const bands = s.bands || {};
+    const bandTxt = Object.keys(bands).length ? Object.keys(bands).map(function(k){ return k + ' ×' + bands[k]; }).join(' · ') : '—';
+    const recTxt = d.recording ? ('เปิดบันทึก (' + d.recorded_observations + ' ครั้ง)') : 'ยังไม่เปิด --record';
+    cardsEl.appendChild(mkCard('เครือข่ายที่เห็น', String(s.network_count == null ? 0 : s.network_count),
+      'SSID ไม่ซ้ำ ' + (s.ssid_count == null ? 0 : s.ssid_count) + ' · BSSID', 'acc'));
+    cardsEl.appendChild(mkCard('แรงสุด', (s.strongest_signal_pct == null ? '—' : s.strongest_signal_pct + '%'),
+      (s.strongest_ssid || '—') + ' (~' + (s.strongest_rssi_dbm_est == null ? '?' : s.strongest_rssi_dbm_est) + ' dBm)', 'good'));
+    cardsEl.appendChild(mkCard('เฉลี่ย', (s.avg_signal_pct == null ? '—' : s.avg_signal_pct + '%'),
+      s.min_signal_pct == null ? 'ยังไม่มีข้อมูล' : ('ช่วง ' + s.min_signal_pct + '–' + s.max_signal_pct + '%')));
+    cardsEl.appendChild(mkCard('แบนด์/คลื่น', bandTxt, 'จาก netsh', '', true));
+    cardsEl.appendChild(mkCard('สแกนสะสม', String(d.scan_count || 0),
+      'ทุก ' + d.scan_interval_s + ' วิ · อัป ' + fmtUp(d.uptime_s)));
+    cardsEl.appendChild(mkCard('บันทึก 3D data', String(d.recorded_observations || 0), recTxt, '', true));
+  }
+
+  function renderTable(d){
+    const nets = d.networks || [];
+    netCount.textContent = String(nets.length);
+    tbody.textContent = '';
+    if (!nets.length){
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 10; td.className = 'muted';
+      td.textContent = d.error ? ('สแกนไม่สำเร็จ: ' + d.error) : 'ยังไม่พบเครือข่าย Wi-Fi (netsh ไม่พบสัญญาณ หรือกำลังสแกน)';
+      tr.appendChild(td); tbody.appendChild(tr);
+      return;
+    }
+    nets.forEach(function(n){
+      const tr = document.createElement('tr');
+      const ssid = document.createElement('td');
+      const b = document.createElement('b'); b.textContent = n.ssid || '(hidden)'; ssid.appendChild(b);
+      const bssid = document.createElement('td'); bssid.className = 'mono'; bssid.textContent = n.bssid;
+      const sig = document.createElement('td'); sig.className = 'num'; sig.textContent = n.signal_pct == null ? '—' : n.signal_pct + '%';
+      const dbm = document.createElement('td'); dbm.className = 'num'; dbm.textContent = n.rssi_dbm_est == null ? '—' : String(n.rssi_dbm_est);
+      const ch = document.createElement('td'); ch.className = 'num'; ch.textContent = n.channel == null ? '—' : String(n.channel);
+      const band = document.createElement('td'); band.textContent = n.band || '—';
+      const radio = document.createElement('td'); radio.textContent = n.radio || '—';
+      const trend = document.createElement('td');
+      const trSpan = document.createElement('span');
+      if (n.trend_pct == null){ trSpan.className = 'trend flat'; trSpan.textContent = '—'; }
+      else if (n.trend_pct > 1){ trSpan.className = 'trend up'; trSpan.textContent = '▲ +' + n.trend_pct + '%'; }
+      else if (n.trend_pct < -1){ trSpan.className = 'trend down'; trSpan.textContent = '▼ ' + n.trend_pct + '%'; }
+      else { trSpan.className = 'trend flat'; trSpan.textContent = '▬ ' + n.trend_pct + '%'; }
+      trend.appendChild(trSpan);
+      const hist = document.createElement('td');
+      hist.appendChild(sparkline(n.history));
+      const pos = document.createElement('td');
+      const p = d.positions && d.positions[n.bssid];
+      if (p && p.status === 'ok') pos.textContent = '(' + p.x + ', ' + p.y + ') m · RMSE ' + p.rmse_db + ' dB';
+      else { pos.className = 'muted'; pos.textContent = p && p.reason ? ('พอข้อมูลไหม: ' + p.reason) : '—'; }
+      [ssid, bssid, sig, dbm, ch, band, radio, trend, hist, pos].forEach(function(td){ tr.appendChild(td); });
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderPos(d){
+    if (!state.posInit && d.position){
+      posX.value = d.position.x; posY.value = d.position.y; posZ.value = d.position.z;
+      state.posInit = true;
+    }
+    const p = d.position || { x: 0, y: 0, z: 0 };
+    const rec = d.recording
+      ? ('เปิดบันทึกอัตโนมัติ → ' + d.record_path + ' (' + d.recorded_observations + ' observations)')
+      : 'ยังไม่เปิดบันทึก (เริ่มเซิร์ฟเวอร์ด้วย --record captures/live_observations.jsonl)';
+    posInfo.textContent = 'ตำแหน่งปัจจุบัน (' + p.x + ', ' + p.y + ', ' + p.z + ') m · ' + rec;
+  }
+
+  function updateHoverInfo(){
+    const d = state.data;
+    if (!state.hover || !d){
+      infoEl.textContent = 'ชี้ที่แท่งสัญญาณเพื่อดูรายละเอียด · แท่งสูง/สั้น = ความแรง · วงใน = แรงกว่า';
+      return;
+    }
+    const n = (d.networks || []).find(function(x){ return x.bssid === state.hover; });
+    if (!n){ infoEl.textContent = ''; return; }
+    const p = d.positions && d.positions[n.bssid];
+    let txt = n.ssid + ' (' + n.bssid + ') · ' + n.signal_pct + '% (~' + n.rssi_dbm_est + ' dBm)';
+    if (n.trend_pct != null) txt += ' · เปลี่ยน ' + (n.trend_pct > 0 ? '+' : '') + n.trend_pct + '%';
+    txt += ' · ช่อง ' + (n.channel == null ? '?' : n.channel) + ' ' + n.band + ' ' + n.radio;
+    if (p && p.status === 'ok') txt += ' · ตำแหน่งประมาณ (' + p.x + ', ' + p.y + ') m · RMSE ' + p.rmse_db + ' dB';
+    infoEl.textContent = txt;
+  }
+
+  function render(d){
+    state.data = d;
+    state.lastOk = Date.now();
+    scanEvery.textContent = d.scan_interval_s;
+    if (d.error){
+      pill.className = 'pill err'; pill.textContent = 'ERROR';
+    } else if (d.stale){
+      pill.className = 'pill stale'; pill.textContent = 'STALE';
+    } else {
+      pill.className = 'pill live'; pill.textContent = 'LIVE';
+    }
+    const when = d.last_scan_at ? new Date(d.last_scan_at).toLocaleTimeString('th-TH') : '—';
+    meta.textContent = 'สแกนครั้งที่ ' + d.scan_count + ' · ล่าสุด ' + when + ' (' + fmtAge(d.last_scan_age_s) + ')' + (d.error ? ' · error: ' + d.error : '');
+    footTime.textContent = 'อัปเดตหน้าจอ ' + new Date().toLocaleTimeString('th-TH');
+    syncNodes(d);
+    renderCards(d);
+    renderTable(d);
+    renderPos(d);
+    updateHoverInfo();
+  }
+
+  async function poll(){
+    if (state.fetching) return;
+    state.fetching = true;
+    try {
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const d = await r.json();
+      state.error = null;
+      render(d);
+    } catch (err) {
+      state.error = String((err && err.message) || err);
+      pill.className = 'pill err'; pill.textContent = 'OFFLINE';
+      meta.textContent = 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้: ' + state.error;
+    } finally {
+      state.fetching = false;
+    }
+  }
+
+  async function forceRefresh(){
+    refreshBtn.disabled = true;
+    const old = refreshBtn.textContent;
+    refreshBtn.textContent = 'กำลังสแกน…';
+    try {
+      const r = await fetch('/api/refresh', { method: 'POST' });
+      if (r.ok) render(await r.json());
+    } catch (err) {
+      state.error = String((err && err.message) || err);
+    } finally {
+      refreshBtn.disabled = false; refreshBtn.textContent = old;
+    }
+  }
+
+  async function postPosition(){
+    const x = parseFloat(posX.value), y = parseFloat(posY.value), z = parseFloat(posZ.value);
+    if (!isFinite(x) || !isFinite(y) || !isFinite(z)){
+      infoEl.textContent = 'กรุณาใส่ x, y, z เป็นตัวเลข (เมตร)';
+      return;
+    }
+    try {
+      const r = await fetch('/api/position', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ x: x, y: y, z: z })
+      });
+      if (r.ok) render(await r.json());
+    } catch (err) {
+      state.error = String((err && err.message) || err);
+    }
+  }
+
+  refreshBtn.addEventListener('click', forceRefresh);
+  setPosBtn.addEventListener('click', postPosition);
+  stepBtn.addEventListener('click', function(){
+    const x = (parseFloat(posX.value) || 0) + 2;
+    posX.value = String(x);
+    postPosition();
+  });
+  resetBtn.addEventListener('click', function(){ yaw = 0.6; elev = 0.92; zoomScale = 1; });
+  autoRotateEl.addEventListener('change', function(){});
+  canvas.addEventListener('mousedown', function(e){ dragging = true; lx = e.clientX; ly = e.clientY; canvas.style.cursor = 'grabbing'; });
+  window.addEventListener('mouseup', function(){ dragging = false; canvas.style.cursor = 'grab'; });
+  window.addEventListener('mousemove', function(e){
+    if (dragging){
+      yaw += (e.clientX - lx) * 0.008;
+      elev = Math.max(0.25, Math.min(1.35, elev + (e.clientY - ly) * 0.006));
+      lx = e.clientX; ly = e.clientY;
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !W) return;
+    const mx = (e.clientX - rect.left) * (W / rect.width);
+    const my = (e.clientY - rect.top) * (H / rect.height);
+    let best = null, bd = 32 * 32;
+    (state.tops || []).forEach(function(t){
+      const dx = mx - t.x, dy = my - t.y, d = dx * dx + dy * dy;
+      if (d < bd){ bd = d; best = t.bssid; }
+    });
+    if (best !== state.hover){ state.hover = best; updateHoverInfo(); }
+    if (!dragging) canvas.style.cursor = best ? 'pointer' : 'grab';
+  });
+  canvas.addEventListener('wheel', function(e){
+    e.preventDefault();
+    zoomScale = Math.max(0.5, Math.min(3.0, zoomScale * (e.deltaY < 0 ? 1.1 : 0.9)));
+  }, { passive: false });
+  canvas.addEventListener('mouseleave', function(){ state.hover = null; updateHoverInfo(); });
+  window.addEventListener('resize', function(){ resize(); });
+
+  resize();
+  poll();
+  window.setInterval(poll, POLL_MS);
+  loop();
+})();
+"""
+
+
+def build_live_html(interval_s: float) -> str:
+    """Self-contained live dashboard page (polls /api/status)."""
+    js = LIVE_JS.replace("__SCAN_INTERVAL__", str(interval_s))
+    return (LIVE_HTML
+            .replace("__CSS__", CSS + LIVE_CSS)
+            .replace("__JS__", js)
+            .replace("__SCAN_INTERVAL__", str(interval_s)))
+
+
+# --------------------------------------------------------------------------- HTTP server
+class LiveHandler(BaseHTTPRequestHandler):
+    server_version = "RFSonarLive/1.1"
+
+    def log_message(self, fmt, *args):  # keep console clean
+        pass
+
+    @property
+    def env(self) -> EnvironmentState:
+        return self.server.env  # type: ignore[attr-defined]
+
+    def _send(self, code, body, ctype, extra=None):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _read_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return {}
+        raw = self.rfile.read(min(n, 1_000_000))
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            return obj if isinstance(obj, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query)
+        if path in ("/", "/index.html", "/live"):
+            self._send(200, build_live_html(self.env.interval), "text/html; charset=utf-8")
+        elif path == "/api/status":
+            if (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes"):
+                self.env.refresh()
+            self._json(200, self.env.status())
+        elif path == "/api/health":
+            st = self.env.status()
+            self._json(200, {
+                "ok": bool(st["ok"]),
+                "service": "rf-sonar-live",
+                "uptime_s": st["uptime_s"],
+                "scan_count": st["scan_count"],
+                "scan_interval_s": st["scan_interval_s"],
+                "last_scan_at": st["last_scan_at"],
+                "last_scan_age_s": st["last_scan_age_s"],
+                "stale": st["stale"],
+                "error": st["error"],
+            })
+        elif path == "/api/history":
+            st = self.env.status()
+            self._json(200, {
+                "service": "rf-sonar-live",
+                "generated_at": st["generated_at"],
+                "scan_interval_s": st["scan_interval_s"],
+                "history_len": self.env.history_len,
+                "series": [{"bssid": n["bssid"], "ssid": n["ssid"], "history": n["history"]}
+                           for n in st["networks"]],
+            })
+        elif path == "/api/stream":
+            self._stream()
+        elif path == "/api":
+            self._json(200, {
+                "service": "rf-sonar-live",
+                "endpoints": {
+                    "GET /api/status": "current environment status JSON (+ ?refresh=1 to scan now)",
+                    "GET /api/health": "short health check",
+                    "GET /api/history": "RSSI history per BSSID",
+                    "GET /api/stream": "Server-Sent Events stream (event: status)",
+                    "POST /api/refresh": "force an immediate scan",
+                    "POST /api/position": "set laptop position {x,y,z} (metres), scan and record observation",
+                },
+            })
+        else:
+            self._json(404, {"error": "not found", "path": parsed.path})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query)
+        if path in ("/api/refresh", "/api/scan"):
+            self._json(200, self.env.refresh())
+            return
+        if path == "/api/position":
+            body = self._read_json()
+            vals = {}
+            for k in ("x", "y", "z", "label"):
+                if k in body and body[k] is not None:
+                    vals[k] = body[k]
+                elif k in qs and qs[k]:
+                    vals[k] = qs[k][0]
+            if "x" not in vals and "y" not in vals:
+                self._json(400, {"error": "provide x and y in metres (JSON body or query string)"})
+                return
+            try:
+                self.env.update_position(**vals)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, self.env.refresh())
+            return
+        self._json(404, {"error": "not found", "path": parsed.path})
+
+    def _stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.close_connection = True
+        last = -1
+        try:
+            while not self.env._stop.is_set():
+                seq = self.env.wait_for_update(last, timeout=10.0)
+                if seq == last:
+                    self.wfile.write(b": heartbeat\n\n")
+                else:
+                    payload = json.dumps(self.env.status(), ensure_ascii=False)
+                    self.wfile.write(("event: status\ndata: " + payload + "\n\n").encode("utf-8"))
+                    last = seq
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+            return
+
+
+class LiveServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_server(env: EnvironmentState, host: str = "127.0.0.1", port: int = 8765) -> LiveServer:
+    srv = LiveServer((host, int(port)), LiveHandler)
+    srv.env = env  # type: ignore[attr-defined]
+    return srv
+
+
+def cmd_serve(args):
+    interval = max(0.5, float(args.interval))
+    record_path = Path(args.record) if args.record else None
+    obs_arg = args.obs or args.record
+    obs_path = Path(obs_arg) if obs_arg else None
+    if args.input:
+        in_path = Path(args.input)
+
+        def scan_fn():
+            return scan_from_input(in_path)
+
+        source = f"saved netsh text (re-read each scan): {in_path}"
+    else:
+        scan_fn = live_wifi_scan
+        source = "live Windows 'netsh wlan show networks mode=bssid'"
+    env = EnvironmentState(scan_fn, interval=interval, obs_path=obs_path, record_path=record_path,
+                           tx_dbm=args.tx_dbm, path_loss_n=args.n)
+    srv = make_server(env, args.host, args.port)
+    host, port = srv.server_address[0], srv.server_address[1]
+    shown_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    env.start()
+    print(f"rf-sonar-lite live server: http://{shown_host}:{port}/")
+    print(f"  source       : {source}")
+    print(f"  scan interval: {interval:g} s")
+    print(f"  dashboard    : http://{shown_host}:{port}/  (realtime 3D GUI, auto refresh)")
+    print(f"  API          : /api/status  /api/health  /api/history  /api/stream (SSE)")
+    print(f"  actions      : POST /api/refresh  ·  POST /api/position {{\"x\":2,\"y\":0,\"z\":1}}")
+    if record_path is not None:
+        print(f"  recording    : every scan -> {record_path} (current position x={env.position['x']}, y={env.position['y']}, z={env.position['z']})")
+    if obs_path is not None:
+        print(f"  estimations  : AP positions from {obs_path}")
+    print("Press Ctrl+C to stop.", flush=True)
+    try:
+        srv.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        print("\nstopping live server ...")
+    finally:
+        env.stop()
+        srv.server_close()
+    return 0
+
+
 # --------------------------------------------------------------------------- CLI
 def _print_scan(entries):
     if not entries:
@@ -698,6 +1653,17 @@ def build_parser():
     g.add_argument("--n", type=float, default=DEFAULT_PATH_LOSS_N)
     g.add_argument("--title", default="RF signal map 3D (Wi-Fi RSSI survey)")
     g.set_defaults(func=cmd_report)
+
+    v = sub.add_parser("serve", help="live HTTP server: realtime 3D GUI dashboard + JSON/SSE API for other programs")
+    v.add_argument("--host", default="127.0.0.1", help="bind address (default localhost only)")
+    v.add_argument("--port", type=int, default=8765)
+    v.add_argument("--interval", type=float, default=4.0, help="seconds between Wi-Fi scans (min 0.5)")
+    v.add_argument("--input", help="re-read a saved netsh text file each scan (demo/offline/testing; no real Wi-Fi)")
+    v.add_argument("--obs", help="observations JSONL for AP position estimates (defaults to --record if given)")
+    v.add_argument("--record", help="append an observation (3D data) for every scan to this JSONL")
+    v.add_argument("--tx-dbm", type=float, default=DEFAULT_TX_DBM)
+    v.add_argument("--n", type=float, default=DEFAULT_PATH_LOSS_N)
+    v.set_defaults(func=cmd_serve)
     return p
 
 
