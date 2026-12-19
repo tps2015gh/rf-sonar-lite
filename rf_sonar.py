@@ -1280,7 +1280,7 @@ LIVE_HTML = r"""<!doctype html>
   <h2>📍 พื้นที่ 2D — คลิกตรงบริเวณที่คุณอยู่ตอนนี้ (X–Y เมตร) เพื่อ calibrate ตำแหน่ง</h2>
   <div class="axishint" style="align-items:center">
     <span>👆 <b>คลิกบนแผนที่</b> ตรงบริเวณที่คุณยืน/นั่งอยู่ → ระบบบันทึก <b>x, y</b> (z = 1.0 ม. คงที่) + สแกน Wi-Fi + append observation (3D data) ให้ทันที — <b>ไม่ต้องพิมพ์ x/y และไม่ต้องใช้เข็มทิศ</b></span>
-    <label class="small" style="display:inline-flex;flex-direction:row;align-items:center;gap:5px;color:var(--text)"><input type="checkbox" id="posSnap" checked> snap 0.5 ม.</label>
+    <label class="small" style="display:inline-flex;flex-direction:row;align-items:center;gap:5px;color:var(--text)">snap <select id="posSnap" style="background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:4px 7px;font:inherit"><option value="0.1" selected>0.1 ม.</option><option value="0.25">0.25 ม.</option><option value="0.5">0.5 ม.</option><option value="1">1 ม.</option></select></label>
     <label class="small" style="display:inline-flex;flex-direction:row;align-items:center;gap:5px;color:#ffb3ec"><input type="checkbox" id="placeApMode"> 📌 โหมดวางตำแหน่งอุปกรณ์อ้างอิง (AP/hotspot ที่เลือกในหัวข้อ Calibrate)</label>
     <span class="small muted" id="posHover">ชี้เมาส์บนแผนที่เพื่อดูพิกัด</span>
   </div>
@@ -2102,7 +2102,7 @@ LIVE_JS = r"""
     const my = (e.clientY - rect.top) * (g.h / rect.height);
     let x = g.cx + (mx - g.ox) / g.scale;
     let y = g.cy - (my - g.oy) / g.scale;
-    const step = (posSnap && posSnap.checked) ? 0.5 : 0.1;
+    const step = (posSnap && parseFloat(posSnap.value)) || 0.1;
     x = Math.round(x / step) * step;
     y = Math.round(y / step) * step;
     return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
