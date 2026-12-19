@@ -87,6 +87,8 @@ py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt
 | `GET /api/status?refresh=1` | สั่งสแกนใหม่ทันทีแล้วคืน JSON สถานะ |
 | `GET /api/health` | health check สั้น ๆ (`ok`, `last_scan_age_s`, `stale`, `error`) |
 | `GET /api/history` | ประวัติ RSSI ย้อนหลังต่อ BSSID (`series[].history`) |
+| `GET /api/compass` | ดูทิศอ้างอิงที่บันทึกไว้ (`north_offset_deg`, `calibrated`, `calibrated_at`) |
+| `POST /api/compass` | บันทึกทิศอ้างอิงถาวร `{"north_offset_deg":90}` (0=เหนือ, 90=ตะวันออก) → เขียนลง `captures/compass.json` |
 | `GET /api/stream` | Server-Sent Events (`event: status` + JSON ทุกครั้งที่สแกน, heartbeat ทุก ~10 วิ) |
 | `POST /api/refresh` | สั่งสแกนใหม่ทันที (คืน JSON สถานะ) |
 | `POST /api/position` | ตั้งตำแหน่งโน้ตบุ๊ก `{"x":2,"y":0,"z":1}` → สแกน + append observation + คืนสถานะ |
@@ -130,6 +132,15 @@ print(status["summary"]["network_count"], status["networks"][0]["ssid"], status[
 
 > ค่า `stale: true` หรือ `age > 3×interval` = ข้อมูลค้าง/การสแกนมีปัญหา · ถ้าต้องการให้เครื่องอื่นในวง LAN เรียก API ได้ให้เพิ่ม `--host 0.0.0.0` (ระวัง SSID/BSSID รั่วในวง; ค่าเริ่มต้นเป็น localhost เท่านั้น)
 
+### เข็มทิศอ้างอิง — ตั้งเทียบครั้งเดียว จำถาวร
+
+โน้ตบุ๊กเครื่องนี้ **ไม่มีเซนเซอร์เข็มทิศ/แมกนีโตมิเตอร์** (ตรวจแล้ว: `Magnetometer`, `OrientationSensor`, `Accelerometer`, `Gyroscope`, `Inclinometer` = ไม่มีในระบบ) จึงอ่านทิศเหนือจริงอัตโนมัติไม่ได้ — แต่มีโหมด **ทิศอ้างอิงแบบตั้งเองครั้งเดียว**:
+
+- ในหน้าเว็บช่อง **"แกน +X ของแผนที่ชี้ไปทาง (องศาเทียบเหนือ)"** (0=เหนือ, 90=ตะวันออก) → กด `💾 บันทึกทิศอ้างอิง (จำถาวร)` หรือเรียก `POST /api/compass`
+- ระบบบันทึกลง `captures/compass.json` (เปลี่ยน path ได้ด้วย `--compass`) แล้ว **จำตลอดไป** — รีสตาร์ตเซิร์ฟเวอร์/เปิดใหม่ก็โหลดค่าเดิมกลับมาและวาดเส้น **N** สีส้มบนภาพ 3D โดยไม่ต้องตั้งซ้ำ
+- ไม่ใช่การอ่านเข็มทิศจริง: มุมมอง 3D ยังลากหมุน/ซูมได้อิสระ; การหมุนอัตโนมัติ/เส้นเรดาร์เป็นแอนิเมชัน (ค่าเริ่มต้นปิดแล้ว เปิดได้ที่ checkbox)
+- ตัวอย่าง: `Invoke-RestMethod http://127.0.0.1:8765/api/compass -Method Post -ContentType 'application/json' -Body '{"north_offset_deg":90}'`
+
 ## Demo / tests (ไม่ต้องใช้ Wi-Fi จริง)
 
 ```powershell
@@ -140,7 +151,7 @@ Start-Process demo\rf_map_3d.html
 py -m unittest discover -s tests -v
 ```
 
-ผลทดสอบบนเครื่องที่พัฒนา: **13 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/stream` + `/api/position` ผ่าน, append observations เพิ่มทุกครั้งที่ย้ายตำแหน่ง) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
+ผลทดสอบบนเครื่องที่พัฒนา: **14 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/stream` + `/api/position` + `/api/compass` ผ่าน, append observations เพิ่มทุกครั้งที่ย้ายตำแหน่ง, ค่าทิศอ้างอิงจำข้ามการรีสตาร์ต) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
 
 ## Commands
 
@@ -149,7 +160,7 @@ py rf_sonar.py scan [--input FILE] [--json OUT]
 py rf_sonar.py record --x X [--y Y] [--z Z] [--label NAME] [--input FILE] [--out JSONL]
 py rf_sonar.py simulate [--out JSONL] [--truth JSON] [--seed 7] [--noise 1.4]
 py rf_sonar.py report [OBS_JSONL] [-o HTML] [--truth JSON] [--tx-dbm -55] [--n 2.8] [--title TEXT]
-py rf_sonar.py serve [--host 127.0.0.1] [--port 8765] [--interval 4] [--input FILE] [--obs JSONL] [--record JSONL]
+py rf_sonar.py serve [--host 127.0.0.1] [--port 8765] [--interval 4] [--input FILE] [--obs JSONL] [--record JSONL] [--compass FILE]
 ```
 
 `--input FILE` = ไฟล์ข้อความจาก `netsh wlan show networks mode=bssid` (ใช้ทดสอบ/ออฟไลน์; รองรับ label อังกฤษ/ไทย)
@@ -165,6 +176,7 @@ py rf_sonar.py serve [--host 127.0.0.1] [--port 8765] [--interval 4] [--input FI
 
 ## ข้อจำกัด / ข้อควรระวัง
 
+- **ตรวจคน/กำแพง/เฟอร์นิเจอร์ไม่ได้:** Wi-Fi RSSI เป็นค่าความแรงรวมของสัญญาณ ไม่มีความละเอียดเชิงพื้นที่/ทิศทาง — บอกไม่ได้ว่ามีใครนั่ง/ยืนตรงไหน หรือกำแพงอยู่ตรงไหน · คนเดินบัง/ประตูเปิดปิด/วัตถุบังทำให้สัญญาณลดหรือแกว่งได้ (ดูได้จาก trend/sparkline) แต่เป็นเพียง "มีการเปลี่ยนแปลงของสัญญาณ" ไม่ใช่การตรวจจับตัวคน · ถ้าต้องการตรวจจับคน/วัตถุ/ระยะจริงต้องใช้อุปกรณ์เช่น mmWave/UWB radar, LiDAR/กล้อง depth (เช่น ARCore), อัลตราโซนิก หรือ Wi-Fi CSI/RTT กับหลาย AP ที่รองรับ
 - ไม่ใช่ SONAR/LiDAR — ไม่มี 3D geometry ของกำแพง/วัตถุ; แผนที่คือ **ฟังก์ชันความแรงสัญญาณ** ไม่ใช่ระยะจริง
 - RSSI แปรปรวนตามคนเดิน/ประตู/ทิศทางเสา; ค่า `Tx`, `n` เป็นสมมติฐาน (Indoor มัก n ≈ 2.5–4; Tx ขึ้นกับ AP) → calibrate ได้
 - Bluetooth LE ยังไม่ทำงานใน WinRT บนเครื่องทดสอบ (radio not ready) — ไม่มีการส่งสัญญาณรบกวน/จับแพ็กเก็ตข้อมูล; เป็น passive listen จาก OS scan เท่านั้น

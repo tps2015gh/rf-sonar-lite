@@ -186,10 +186,33 @@ class LiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 st.update_position(x="abc")
 
+    def test_compass_persists_across_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "compass.json"
+            st = rf.EnvironmentState(self._fake_scan, interval=0.5, compass_path=cp)
+            self.assertFalse(st.status()["compass"]["calibrated"])
+            self.assertEqual(st.status()["compass"]["north_offset_deg"], 0.0)
+            c = st.set_compass(90)
+            self.assertEqual(c["north_offset_deg"], 90.0)
+            self.assertTrue(c["calibrated"])
+            self.assertTrue(cp.exists())
+            # brand-new instance (server restart) loads the saved reference once and forever
+            st2 = rf.EnvironmentState(self._fake_scan, interval=0.5, compass_path=cp)
+            s2 = st2.status()
+            self.assertTrue(s2["compass"]["calibrated"])
+            self.assertEqual(s2["compass"]["north_offset_deg"], 90.0)
+            self.assertIsNotNone(s2["compass"]["calibrated_at"])
+            self.assertEqual(st2.set_compass(450)["north_offset_deg"], 90.0)
+            self.assertEqual(st2.set_compass(-30)["north_offset_deg"], 330.0)
+            with self.assertRaises(ValueError):
+                st2.set_compass("north")
+
     def test_http_api_and_dashboard(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = Path(tmp) / "obs.jsonl"
-            st = rf.EnvironmentState(self._fake_scan, interval=0.5, obs_path=rec, record_path=rec)
+            cp = Path(tmp) / "compass.json"
+            st = rf.EnvironmentState(self._fake_scan, interval=0.5, obs_path=rec, record_path=rec,
+                                     compass_path=cp)
             srv = rf.make_server(st, "127.0.0.1", 0)
             port = srv.server_address[1]
             base = f"http://127.0.0.1:{port}"
@@ -219,8 +242,25 @@ class LiveTests(unittest.TestCase):
                     html = r.read().decode("utf-8")
                 self.assertIn("<canvas", html)
                 self.assertIn("/api/status", html)
+                self.assertIn("/api/compass", html)
                 self.assertIn("/api/stream", html)
                 self.assertNotIn("https://", html)
+
+                with urllib.request.urlopen(base + "/api/compass", timeout=5) as r:
+                    comp = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(comp["compass"]["calibrated"])
+                req = urllib.request.Request(
+                    base + "/api/compass",
+                    data=json.dumps({"north_offset_deg": 135}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    comp = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(comp["compass"]["north_offset_deg"], 135.0)
+                self.assertTrue(comp["compass"]["calibrated"])
+                self.assertTrue(cp.exists())
+                with urllib.request.urlopen(base + "/api/status", timeout=5) as r:
+                    data2 = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(data2["compass"]["north_offset_deg"], 135.0)
 
                 req = urllib.request.Request(
                     base + "/api/position",

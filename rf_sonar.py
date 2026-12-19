@@ -34,6 +34,7 @@ DEFAULT_TX_DBM = -55.0      # approx dBm at 1 m (in this tool's percent->dBm sca
 DEFAULT_PATH_LOSS_N = 2.8   # path-loss exponent (2 = free space, 3-4 indoors)
 DEFAULT_OBS = Path("captures/observations.jsonl")
 DEFAULT_REPORT = Path("rf_map_3d.html")
+DEFAULT_COMPASS = Path("captures/compass.json")
 
 SSID_RE = re.compile(r"^\s*SSID\s+\d+\s*:\s*(.*)$")
 BSSID_RE = re.compile(r"^\s*BSSID\s+\d+\s*:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
@@ -620,12 +621,41 @@ def summarize_networks(networks):
     }
 
 
+def default_compass():
+    return {
+        "north_offset_deg": 0.0,
+        "calibrated": False,
+        "calibrated_at": None,
+        "note": ("manual reference only — no compass/magnetometer sensor on this laptop. "
+                 "Value = bearing of map +X axis in degrees clockwise from North (0=N, 90=E), "
+                 "saved once and reused on every start."),
+    }
+
+
+def load_compass(path) -> dict:
+    """Load a previously saved compass reference, or return defaults."""
+    data = default_compass()
+    if path is not None:
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("north_offset_deg") is not None:
+                v = float(raw["north_offset_deg"])
+                if math.isfinite(v):
+                    data["north_offset_deg"] = round(v % 360.0, 2)
+                    data["calibrated"] = bool(raw.get("calibrated", True))
+                    data["calibrated_at"] = raw.get("calibrated_at")
+        except Exception:  # noqa: BLE001 - missing/broken file -> defaults
+            pass
+    return data
+
+
 class EnvironmentState:
     """Thread-safe live Wi-Fi environment state (latest scan, history, 3D data)."""
 
     def __init__(self, scan_fn, interval: float = 4.0, obs_path: Path | None = None,
                  record_path: Path | None = None, tx_dbm: float = DEFAULT_TX_DBM,
-                 path_loss_n: float = DEFAULT_PATH_LOSS_N, history_len: int = 60):
+                 path_loss_n: float = DEFAULT_PATH_LOSS_N, history_len: int = 60,
+                 compass_path: Path | None = None):
         self.scan_fn = scan_fn
         self.interval = max(0.5, float(interval))
         self.obs_path = obs_path
@@ -633,6 +663,8 @@ class EnvironmentState:
         self.tx_dbm = tx_dbm
         self.path_loss_n = path_loss_n
         self.history_len = max(2, int(history_len))
+        self.compass_path = Path(compass_path) if compass_path is not None else None
+        self.compass = load_compass(self.compass_path)
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._stop = threading.Event()
@@ -668,6 +700,27 @@ class EnvironmentState:
             if label is not None:
                 self.position["label"] = str(label)[:80]
             return dict(self.position)
+
+    def set_compass(self, north_offset_deg):
+        """Save a manual compass reference once; it is persisted and reused on restart."""
+        try:
+            v = float(north_offset_deg)
+        except (TypeError, ValueError):
+            raise ValueError("north_offset_deg must be a number in degrees")
+        if not math.isfinite(v):
+            raise ValueError("north_offset_deg must be a finite number")
+        c = {
+            "north_offset_deg": round(v % 360.0, 2),
+            "calibrated": True,
+            "calibrated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "note": default_compass()["note"],
+        }
+        with self._lock:
+            self.compass = c
+            if self.compass_path is not None:
+                self.compass_path.parent.mkdir(parents=True, exist_ok=True)
+                self.compass_path.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding="utf-8")
+        return dict(c)
 
     def _load_positions_locked(self, now):
         if self.obs_path is None:
@@ -785,6 +838,8 @@ class EnvironmentState:
                 "record_path": str(self.record_path) if self.record_path is not None else None,
                 "recorded_observations": self.record_count,
                 "position": dict(self.position),
+                "compass": dict(self.compass),
+                "compass_path": str(self.compass_path) if self.compass_path is not None else None,
                 "note": ("Wi-Fi RSSI survey (not SONAR/LiDAR): signal %/dBm are estimates; "
                          "AP positions need >=3 survey points and assume a log-distance model."),
             }
@@ -844,7 +899,7 @@ LIVE_HTML = r"""<!doctype html>
 <header class="hdr">
   <div>
     <h1>RF Environment — LIVE 3D status</h1>
-    <div class="sub">สถานะคลื่น Wi-Fi รอบตัวโน้ตบุ๊กแบบเรียลไทม์ · สแกนทุก <b id="scanEvery">__SCAN_INTERVAL__</b> วินาที · <span id="meta">กำลังเชื่อมต่อ…</span></div>
+    <div class="sub">สถานะคลื่น Wi-Fi รอบตัวโน้ตบุ๊กแบบเรียลไทม์ · สแกนทุก <b id="scanEvery">__SCAN_INTERVAL__</b> วินาที · <span id="meta">กำลังเชื่อมต่อ…</span> · 🧭 โน้ตบุ๊กไม่มีเข็มทิศ: มุมมอง 3D เป็นแอนิเมชัน (ปิด/เปิดการหมุนได้ที่ช่องด้านล่าง)</div>
   </div>
   <div class="hdr-status">
     <span id="pill" class="pill warn">CONNECTING</span>
@@ -859,9 +914,9 @@ LIVE_HTML = r"""<!doctype html>
 <div class="viewer">
   <div class="controls">
     <button id="resetView" type="button">↺ รีเซ็ตมุมมอง</button>
-    <label class="small"><input type="checkbox" id="autoRotate" checked> หมุนอัตโนมัติ</label>
-    <label class="small"><input type="checkbox" id="sweepChk" checked> เส้นสแกนเรดาร์</label>
-    <span class="small muted">ลากเพื่อหมุน · ล้อเมาส์เพื่อซูม · ชี้ที่แท่งเพื่อดูรายละเอียด</span>
+    <label class="small"><input type="checkbox" id="autoRotate"> หมุนอัตโนมัติ</label>
+    <label class="small"><input type="checkbox" id="sweepChk"> เส้นสแกนเรดาร์</label>
+    <span class="small muted">ลากเพื่อหมุน · ล้อเมาส์เพื่อซูม · ชี้ที่แท่งเพื่อดูรายละเอียด · 🧭 ไม่มีเซนเซอร์เข็มทิศ: การหมุนเป็นแอนิเมชันเท่านั้น</span>
   </div>
   <div class="canvasbox"><canvas id="scene"></canvas></div>
   <div id="apInfo" class="apinfo">ชี้ที่แท่งสัญญาณเพื่อดูรายละเอียด</div>
@@ -870,6 +925,7 @@ LIVE_HTML = r"""<!doctype html>
     <span><span class="dot" style="background:#b8d563"></span>60–74%</span>
     <span><span class="dot" style="background:#ffc46b"></span>40–59%</span>
     <span><span class="dot" style="background:#ff6b7a"></span>&lt; 40% (อ่อน)</span>
+    <span><span class="dot" style="background:#ffc46b"></span>N ทิศเหนืออ้างอิง (ตั้งครั้งเดียว จำถาวร)</span>
     <span class="muted">แท่งสูง = แรง · อยู่ใกล้วงใน = แรงกว่า (ระยะเชิงสัญญาณ)</span>
   </div>
 </div>
@@ -888,6 +944,16 @@ LIVE_HTML = r"""<!doctype html>
 </section>
 
 <section class="panel">
+  <h2>🧭 เข็มทิศอ้างอิง (ตั้งเทียบครั้งเดียว แล้วจำถาวร)</h2>
+  <div class="posrow">
+    <label>แกน +X ของแผนที่ชี้ไปทาง (องศาเทียบเหนือ · 0=เหนือ, 90=ตะวันออก)<input id="northOffset" type="number" step="5" min="0" max="359" value="0" style="width:120px"></label>
+    <button id="saveCompass" type="button">💾 บันทึกทิศอ้างอิง (จำถาวร)</button>
+  </div>
+  <div class="posinfo" id="compassInfo">—</div>
+  <p class="small muted" style="margin-bottom:0">โน้ตบุ๊กนี้ <b>ไม่มีเซนเซอร์เข็มทิศ/แมกนีโตมิเตอร์</b> จึงอ่านทิศจริงเองไม่ได้ — โหมดนี้ให้คุณ <b>ตั้งทิศอ้างอิงเทียบครั้งเดียว</b> แล้วระบบบันทึกลงไฟล์ <code>captures/compass.json</code> จำไปตลอด (รีสตาร์ตเซิร์ฟเวอร์/เปิดใหม่ก็ยังใช้ค่าเดิม) และวาดเส้น <b>N</b> สีส้มบนภาพ 3D · มุมมองยังลากหมุนอิสระ (ไม่ใช่การอ่านเข็มทิศจากเซนเซอร์)</p>
+</section>
+
+<section class="panel">
   <h2>เครือข่ายที่ตรวจพบตอนนี้ (<span id="netCount">0</span>)</h2>
   <div class="tblwrap"><table>
     <thead><tr><th>SSID</th><th>BSSID</th><th class="num">Signal %</th><th class="num">~dBm</th><th class="num">Ch</th><th>Band</th><th>Radio</th><th>Trend</th><th>ประวัติ</th><th>ตำแหน่งประมาณ (x, y) m</th></tr></thead>
@@ -903,6 +969,8 @@ LIVE_HTML = r"""<!doctype html>
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/status?refresh=1 # สั่งสแกนใหม่ทันทีแล้วคืน JSON
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/health         # health check สั้น ๆ (ok, last_scan_age_s, stale)
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/history        # ประวัติ RSSI ย้อนหลังต่อ BSSID
+GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/compass        # ดูทิศอ้างอิงที่บันทึกไว้
+POST http://<span id="apiHost">127.0.0.1:8765</span>/api/compass        # {"north_offset_deg":90} บันทึกทิศอ้างอิงถาวร
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/stream         # Server-Sent Events (push ทุกครั้งที่สแกน)
 POST http://<span id="apiHost">127.0.0.1:8765</span>/api/refresh        # สั่งสแกนใหม่ทันที (คืน JSON สถานะ)
 POST http://<span id="apiHost">127.0.0.1:8765</span>/api/position       # {"x":2,"y":0,"z":1} ตั้งตำแหน่ง+สแกน+บันทึก</pre>
@@ -938,12 +1006,15 @@ LIVE_JS = r"""
   const refreshBtn = document.getElementById('refreshBtn');
   const resetBtn = document.getElementById('resetView');
   const footTime = document.getElementById('footTime');
+  const northOffset = document.getElementById('northOffset');
+  const saveCompassBtn = document.getElementById('saveCompass');
+  const compassInfo = document.getElementById('compassInfo');
   apiHost.textContent = location.host || '127.0.0.1:8765';
 
   let W = 0, H = 520, zoomFit = 50, zoomScale = 1;
   let yaw = 0.6, elev = 0.92;
   let dragging = false, lx = 0, ly = 0;
-  const state = { data: null, error: null, nodes: {}, hover: null, tops: [], sweep: 0, fetching: false, posInit: false, lastOk: 0 };
+  const state = { data: null, error: null, nodes: {}, hover: null, tops: [], sweep: 0, fetching: false, posInit: false, compassInit: false, compass: null, lastOk: 0 };
 
   function resize(){
     const w = Math.max(460, canvas.parentElement.clientWidth || 800);
@@ -1049,6 +1120,20 @@ LIVE_JS = r"""
     ctx.font = '11.5px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
     ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(180,205,240,0.85)';
     ctx.fillText('โน้ตบุ๊ก (ศูนย์กลาง)', c1[0] + 8, c1[1] + 4);
+
+    // manual north reference (saved once in captures/compass.json)
+    const noff = (((state.compass && state.compass.north_offset_deg) || 0)) * Math.PI / 180;
+    const na = -noff;
+    const n0 = project(0, 0, 0.05);
+    const n1 = project(Math.cos(na) * 2.6, Math.sin(na) * 2.6, 0.05);
+    ctx.strokeStyle = 'rgba(255,196,107,0.85)'; ctx.lineWidth = 2; ctx.setLineDash([6, 5]);
+    ctx.beginPath(); ctx.moveTo(n0[0], n0[1]); ctx.lineTo(n1[0], n1[1]); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#ffc46b';
+    ctx.beginPath(); ctx.arc(n1[0], n1[1], 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.font = 'bold 13px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillStyle = '#ffd88f';
+    ctx.fillText('N ทิศเหนือ (อ้างอิง)', n1[0] + 8, n1[1] - 4);
 
     // bars (smoothly animated)
     const list = [];
@@ -1200,6 +1285,21 @@ LIVE_JS = r"""
     posInfo.textContent = 'ตำแหน่งปัจจุบัน (' + p.x + ', ' + p.y + ', ' + p.z + ') m · ' + rec;
   }
 
+  function renderCompass(d){
+    const c = d.compass || { north_offset_deg: 0, calibrated: false };
+    state.compass = c;
+    if (!state.compassInit){
+      northOffset.value = c.north_offset_deg;
+      state.compassInit = true;
+    }
+    if (c.calibrated){
+      const when = c.calibrated_at ? new Date(c.calibrated_at).toLocaleString('th-TH') : '—';
+      compassInfo.textContent = 'บันทึกไว้แล้ว: แกน +X ชี้ ' + c.north_offset_deg + '° เทียบเหนือ (0=เหนือ, 90=ตะวันออก) · เมื่อ ' + when + ' · จำถาวรใน ' + (d.compass_path || 'captures/compass.json') + ' (รีสตาร์ตแล้วไม่ต้องตั้งใหม่)';
+    } else {
+      compassInfo.textContent = 'ยังไม่เคยบันทึก — ใช้ค่าเริ่มต้น 0° (เหนือ = แกน +X) · ตั้งค่าแล้วกดบันทึก ระบบจะจำถาวร';
+    }
+  }
+
   function updateHoverInfo(){
     const d = state.data;
     if (!state.hover || !d){
@@ -1234,6 +1334,7 @@ LIVE_JS = r"""
     renderCards(d);
     renderTable(d);
     renderPos(d);
+    renderCompass(d);
     updateHoverInfo();
   }
 
@@ -1286,8 +1387,35 @@ LIVE_JS = r"""
     }
   }
 
+  async function saveCompass(){
+    const v = parseFloat(northOffset.value);
+    if (!isFinite(v)){ compassInfo.textContent = 'กรุณาใส่องศาเป็นตัวเลข (0–359)'; return; }
+    saveCompassBtn.disabled = true;
+    try {
+      const r = await fetch('/api/compass', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ north_offset_deg: v })
+      });
+      if (r.ok){
+        const res = await r.json();
+        if (state.data){
+          state.data.compass = res.compass;
+          if (res.compass_path) state.data.compass_path = res.compass_path;
+          renderCompass(state.data);
+        }
+      } else {
+        compassInfo.textContent = 'บันทึกไม่สำเร็จ (HTTP ' + r.status + ')';
+      }
+    } catch (err) {
+      compassInfo.textContent = 'บันทึกไม่สำเร็จ: ' + String((err && err.message) || err);
+    } finally {
+      saveCompassBtn.disabled = false;
+    }
+  }
+
   refreshBtn.addEventListener('click', forceRefresh);
   setPosBtn.addEventListener('click', postPosition);
+  saveCompassBtn.addEventListener('click', saveCompass);
   stepBtn.addEventListener('click', function(){
     const x = (parseFloat(posX.value) || 0) + 2;
     posX.value = String(x);
@@ -1426,6 +1554,12 @@ class LiveHandler(BaseHTTPRequestHandler):
                 "series": [{"bssid": n["bssid"], "ssid": n["ssid"], "history": n["history"]}
                            for n in st["networks"]],
             })
+        elif path == "/api/compass":
+            self._json(200, {
+                "ok": True,
+                "compass": dict(self.env.compass),
+                "compass_path": str(self.env.compass_path) if self.env.compass_path is not None else None,
+            })
         elif path == "/api/stream":
             self._stream()
         elif path == "/api":
@@ -1435,6 +1569,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                     "GET /api/status": "current environment status JSON (+ ?refresh=1 to scan now)",
                     "GET /api/health": "short health check",
                     "GET /api/history": "RSSI history per BSSID",
+                    "GET /api/compass": "saved manual compass reference (persisted north offset)",
+                    "POST /api/compass": "save manual north offset {north_offset_deg} (persists to compass.json)",
                     "GET /api/stream": "Server-Sent Events stream (event: status)",
                     "POST /api/refresh": "force an immediate scan",
                     "POST /api/position": "set laptop position {x,y,z} (metres), scan and record observation",
@@ -1447,8 +1583,27 @@ class LiveHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         qs = parse_qs(parsed.query)
-        if path in ("/api/refresh", "/api/scan"):
+        if path == "/api/refresh" or path == "/api/scan":
             self._json(200, self.env.refresh())
+            return
+        if path == "/api/compass":
+            body = self._read_json()
+            raw_val = body.get("north_offset_deg")
+            if raw_val is None and qs.get("north_offset_deg"):
+                raw_val = qs["north_offset_deg"][0]
+            if raw_val is None:
+                self._json(400, {"error": "provide north_offset_deg (degrees clockwise from North, 0-360)"})
+                return
+            try:
+                c = self.env.set_compass(raw_val)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, {
+                "ok": True,
+                "compass": c,
+                "compass_path": str(self.env.compass_path) if self.env.compass_path is not None else None,
+            })
             return
         if path == "/api/position":
             body = self._read_json()
@@ -1509,6 +1664,7 @@ def cmd_serve(args):
     record_path = Path(args.record) if args.record else None
     obs_arg = args.obs or args.record
     obs_path = Path(obs_arg) if obs_arg else None
+    compass_path = Path(args.compass) if getattr(args, "compass", None) else None
     if args.input:
         in_path = Path(args.input)
 
@@ -1520,7 +1676,7 @@ def cmd_serve(args):
         scan_fn = live_wifi_scan
         source = "live Windows 'netsh wlan show networks mode=bssid'"
     env = EnvironmentState(scan_fn, interval=interval, obs_path=obs_path, record_path=record_path,
-                           tx_dbm=args.tx_dbm, path_loss_n=args.n)
+                           tx_dbm=args.tx_dbm, path_loss_n=args.n, compass_path=compass_path)
     srv = make_server(env, args.host, args.port)
     host, port = srv.server_address[0], srv.server_address[1]
     shown_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
@@ -1529,8 +1685,12 @@ def cmd_serve(args):
     print(f"  source       : {source}")
     print(f"  scan interval: {interval:g} s")
     print(f"  dashboard    : http://{shown_host}:{port}/  (realtime 3D GUI, auto refresh)")
-    print(f"  API          : /api/status  /api/health  /api/history  /api/stream (SSE)")
-    print(f"  actions      : POST /api/refresh  ·  POST /api/position {{\"x\":2,\"y\":0,\"z\":1}}")
+    print(f"  API          : /api/status  /api/health  /api/history  /api/compass  /api/stream (SSE)")
+    print("  actions      : POST /api/refresh  ·  POST /api/position {\"x\":2,\"y\":0,\"z\":1}  ·  POST /api/compass {\"north_offset_deg\":90}")
+    if compass_path is not None:
+        c = env.compass
+        state_txt = f"saved: +X = {c['north_offset_deg']} deg from North" if c.get("calibrated") else "not calibrated yet (default 0 deg)"
+        print(f"  compass ref  : {compass_path} ({state_txt}; persisted across restarts)")
     if record_path is not None:
         print(f"  recording    : every scan -> {record_path} (current position x={env.position['x']}, y={env.position['y']}, z={env.position['z']})")
     if obs_path is not None:
@@ -1661,6 +1821,8 @@ def build_parser():
     v.add_argument("--input", help="re-read a saved netsh text file each scan (demo/offline/testing; no real Wi-Fi)")
     v.add_argument("--obs", help="observations JSONL for AP position estimates (defaults to --record if given)")
     v.add_argument("--record", help="append an observation (3D data) for every scan to this JSONL")
+    v.add_argument("--compass", default=str(DEFAULT_COMPASS),
+                   help="file to persist the manual compass reference (default captures/compass.json; '' to disable)")
     v.add_argument("--tx-dbm", type=float, default=DEFAULT_TX_DBM)
     v.add_argument("--n", type=float, default=DEFAULT_PATH_LOSS_N)
     v.set_defaults(func=cmd_serve)
