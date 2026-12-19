@@ -77,13 +77,15 @@ py rf_sonar.py serve --interval 4 --record captures\live_observations.jsonl
 py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt
 ```
 
-- **Realtime GUI:** หน้าเว็บ `${host}/` เป็น HTML self-contained (vanilla JS `<canvas>`) — หมุน 3D อัตโนมัติ/ลากหมุน/ซูมได้, แท่ง 3D สูงตามความแรง, สีตามระดับสัญญาณ, เส้นสแกนเรดาร์, การ์ดสรุป, ตารางเครือข่ายพร้อม sparkline ประวัติ RSSI, ชี้ที่แท่งเพื่อดูรายละเอียด
-- **เดินย้ายโน้ตบุ๊ก → ข้อมูล 3D เพิ่มเอง:** ในหน้าเว็บช่อง **x / y / z (เมตร)** + ปุ่ม `📍 ตั้งตำแหน่ง + สแกน` หรือ `➡ เดิน +2 ม. (x)` (หรือ `POST /api/position`) — ระบบจะสแกนแล้ว **append observation `(x, y, z, samples)` ลงไฟล์ `--record` ให้อัตโนมัติ** ทุกครั้ง (แม้อยู่จุดเดิมก็บันทึกเพิ่ม); พอมี **≥ 3 จุดที่ต่างกัน** จะประมาณตำแหน่ง AP `(x, y)` ให้เองในตาราง (โน้ตบุ๊กไม่มี GPS จึงกำหนดระยะเดินเองเป็นเมตร)
+- **Realtime GUI:** หน้าเว็บ `${host}/` เป็น HTML self-contained (vanilla JS `<canvas>`) — หมุน 3D/ลากหมุน/ซูมได้, แท่ง 3D สูงตามความแรง, สีตามระดับสัญญาณ, เส้นสแกนเรดาร์, การ์ดสรุป, ตารางเครือข่ายพร้อม sparkline ประวัติ RSSI, ชี้ที่แท่งเพื่อดูรายละเอียด
+- **แกน X/Y/Z + สเกลระยะทางชัดเจน:** ในภาพ 3D มีลูกศรพื้น **+X แดง (ซ้าย–ขวา)**, **+Y เขียว (หน้า–หลัง)**, แกน **−X/−Y** เส้นประ, วงแหวนมีป้ายระยะเชิงสัญญาณ `1.6 / 3.1 / 4.7 / 6.2 ม.`, มุมขวาล่างมี gizmo **X/Y/Z** หมุนตามมุมมอง (Z น้ำเงิน = ความสูง ใช้บันทึกเท่านั้น · ความสูงของแท่ง = ความแรง % ไม่ใช่ Z)
+- **จุดเดิม → จุดใหม่:** มีแผนที่ X–Y มุมมองด้านบน (`#posmap`) แสดง **จุดเดิม** (วงแหวนสีส้ม + พิกัด), **จุดใหม่** (จุดเขียว + พิกัด), ลูกศร/ระยะที่ขยับ `Δx, Δy, กี่เมตร`, จุดสำรวจทั้งหมดสีฟ้า, เส้นกริดทุก 2 ม. พร้อมเลขระยะ, **แถบสเกลระยะทาง (ม.)** มุมขวาบน และเข็ม N — ค่าเหล่านี้อยู่ใน `/api/status` เป็น `previous_position`, `last_move`, `recorded_points`
+- **เดินย้ายโน้ตบุ๊ก → ข้อมูล 3D เพิ่มเอง:** ในหน้าเว็บช่อง **X (แดง) / Y (เขียว) / Z (น้ำเงิน) เมตร** + ปุ่ม `📍 ตั้งตำแหน่ง + สแกน` และปุ่มเดินด่วน `X ±2`, `Y ±2`, `Z ±0.5` (หรือ `POST /api/position`) — ระบบจะสแกนแล้ว **append observation `(x, y, z, samples)` ลงไฟล์ `--record` ให้อัตโนมัติ** ทุกครั้ง (แม้อยู่จุดเดิมก็บันทึกเพิ่ม); พอมี **≥ 3 จุดที่ต่างกัน** จะประมาณตำแหน่ง AP `(x, y)` ให้เองในตาราง (โน้ตบุ๊กไม่มี GPS จึงกำหนดระยะเดินเองเป็นเมตร)
 - **API สำหรับโปรแกรมอื่น** (JSON, อ่านอย่างเดียว, เปิด CORS `*`):
 
 | Method & path | คำอธิบาย |
 |---|---|
-| `GET /api/status` | สถานะล่าสุดทั้งหมด: `ok`, `generated_at`, `scan_interval_s`, `scan_count`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history), `positions`, `position`, `recorded_observations` |
+| `GET /api/status` | สถานะล่าสุดทั้งหมด: `ok`, `generated_at`, `scan_interval_s`, `scan_count`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history), `positions`, `position`, `previous_position`, `last_move` (dx, dy, dz, distance_m), `recorded_points`, `compass`, `recorded_observations` |
 | `GET /api/status?refresh=1` | สั่งสแกนใหม่ทันทีแล้วคืน JSON สถานะ |
 | `GET /api/health` | health check สั้น ๆ (`ok`, `last_scan_age_s`, `stale`, `error`) |
 | `GET /api/history` | ประวัติ RSSI ย้อนหลังต่อ BSSID (`series[].history`) |
@@ -124,6 +126,10 @@ print(status["summary"]["network_count"], status["networks"][0]["ssid"], status[
                 "trend_pct": 0, "history": [88, 88, 88]}],
   "positions": {"00:1a:2b:3c:4d:01": {"status": "ok", "x": 1.0, "y": 1.0, "rmse_db": 1.2, "n_samples": 9}},
   "position": {"x": 2.0, "y": 0.0, "z": 1.0, "label": ""},
+  "previous_position": {"x": 0.0, "y": 0.0, "z": 1.0, "label": ""},
+  "last_move": {"dx": 2.0, "dy": 0.0, "dz": 0.0, "distance_m": 2.0},
+  "recorded_points": [{"x": 0.0, "y": 0.0, "z": 1.0}, {"x": 2.0, "y": 0.0, "z": 1.0}],
+  "compass": {"north_offset_deg": 0.0, "calibrated": true, "calibrated_at": "2026-12-19T20:01:06+00:00"},
   "recording": true,
   "record_path": "captures\\live_observations.jsonl",
   "recorded_observations": 12

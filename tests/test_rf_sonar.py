@@ -168,6 +168,12 @@ class LiveTests(unittest.TestCase):
             st.update_position(2, 0, 1)
             s = st.refresh()
             self.assertEqual(s["recorded_observations"], 2)
+            self.assertEqual(s["previous_position"]["x"], 0.0)
+            self.assertEqual(s["previous_position"]["y"], 0.0)
+            self.assertEqual(s["last_move"]["dx"], 2.0)
+            self.assertEqual(s["last_move"]["dy"], 0.0)
+            self.assertEqual(s["last_move"]["distance_m"], 2.0)
+            self.assertEqual(len(s["recorded_points"]), 2)
             lines = rf.load_observations(rec)
             self.assertEqual(len(lines), 2)
             self.assertEqual((lines[1]["x"], lines[1]["y"], lines[1]["z"]), (2.0, 0.0, 1.0))
@@ -224,6 +230,7 @@ class LiveTests(unittest.TestCase):
                     self.assertEqual(r.status, 200)
                     data = json.loads(r.read().decode("utf-8"))
                 for key in ("ok", "summary", "networks", "positions", "position",
+                            "previous_position", "last_move", "recorded_points",
                             "recorded_observations", "scan_interval_s"):
                     self.assertIn(key, data)
                 self.assertGreaterEqual(data["scan_count"], 1)
@@ -241,6 +248,8 @@ class LiveTests(unittest.TestCase):
                 with urllib.request.urlopen(base + "/", timeout=5) as r:
                     html = r.read().decode("utf-8")
                 self.assertIn("<canvas", html)
+                self.assertIn("id=\"posmap\"", html)
+                self.assertIn("id=\"stepXp\"", html)
                 self.assertIn("/api/status", html)
                 self.assertIn("/api/compass", html)
                 self.assertIn("/api/stream", html)
@@ -269,6 +278,8 @@ class LiveTests(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=5) as r:
                     d = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(d["position"]["x"], 3.0)
+                self.assertEqual(d["previous_position"]["x"], 0.0)
+                self.assertIsNotNone(d["last_move"])
                 self.assertGreaterEqual(d["recorded_observations"], 2)
 
                 req = urllib.request.Request(base + "/api/refresh", data=b"", method="POST")

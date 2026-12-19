@@ -682,6 +682,8 @@ class EnvironmentState:
         self.obs_count = 0
         self.record_count = 0
         self.position = {"x": 0.0, "y": 0.0, "z": 1.0, "label": ""}
+        self.previous_position = None
+        self.obs_points = []
         self._obs_sig = None
         self._est_sig = None
 
@@ -696,9 +698,13 @@ class EnvironmentState:
                 raise ValueError("x, y, z must be numbers (metres)")
             if not all(math.isfinite(v) for v in (xv, yv, zv)):
                 raise ValueError("x, y, z must be finite numbers")
-            self.position.update({"x": round(xv, 3), "y": round(yv, 3), "z": round(zv, 3)})
+            new_pos = {"x": round(xv, 3), "y": round(yv, 3), "z": round(zv, 3),
+                       "label": self.position.get("label", "")}
             if label is not None:
-                self.position["label"] = str(label)[:80]
+                new_pos["label"] = str(label)[:80]
+            if any(abs(new_pos[k] - float(self.position.get(k, 0))) > 1e-9 for k in ("x", "y", "z")):
+                self.previous_position = dict(self.position)
+            self.position = new_pos
             return dict(self.position)
 
     def set_compass(self, north_offset_deg):
@@ -731,6 +737,7 @@ class EnvironmentState:
             self._obs_sig = None
             self._est_sig = None
             self.positions = {}
+            self.obs_points = []
             return
         sig_file = (st.st_mtime_ns, st.st_size)
         if sig_file == self._obs_sig:
@@ -739,6 +746,15 @@ class EnvironmentState:
         try:
             obs = load_observations(self.obs_path)
             self.obs_count = len(obs)
+            pts = []
+            seen_pts = set()
+            for o in obs:
+                key = (round(float(o.get("x", 0.0)), 3), round(float(o.get("y", 0.0)), 3),
+                       round(float(o.get("z", 1.0)), 3))
+                if key not in seen_pts:
+                    seen_pts.add(key)
+                    pts.append({"x": key[0], "y": key[1], "z": key[2]})
+            self.obs_points = pts[-200:]
             pos_sig = frozenset((round(float(o.get("x", 0)), 2), round(float(o.get("y", 0)), 2)) for o in obs)
             if pos_sig != self._est_sig:
                 estimates = estimate_ap_positions(obs, tx_dbm=self.tx_dbm, path_loss_n=self.path_loss_n)
@@ -818,6 +834,14 @@ class EnvironmentState:
                 item = dict(n)
                 item["history"] = list(n.get("history", []))
                 nets.append(item)
+            prev_pos = dict(self.previous_position) if self.previous_position else None
+            last_move = None
+            if prev_pos is not None:
+                dx = round(self.position["x"] - prev_pos["x"], 3)
+                dy = round(self.position["y"] - prev_pos["y"], 3)
+                dz = round(self.position["z"] - prev_pos["z"], 3)
+                last_move = {"from": prev_pos, "to": dict(self.position), "dx": dx, "dy": dy, "dz": dz,
+                             "distance_m": round(math.hypot(dx, dy), 3)}
             return {
                 "ok": self.last_error is None and self.last_scan_epoch is not None,
                 "service": "rf-sonar-live",
@@ -838,6 +862,9 @@ class EnvironmentState:
                 "record_path": str(self.record_path) if self.record_path is not None else None,
                 "recorded_observations": self.record_count,
                 "position": dict(self.position),
+                "previous_position": prev_pos,
+                "last_move": last_move,
+                "recorded_points": list(self.obs_points),
                 "compass": dict(self.compass),
                 "compass_path": str(self.compass_path) if self.compass_path is not None else None,
                 "note": ("Wi-Fi RSSI survey (not SONAR/LiDAR): signal %/dBm are estimates; "
@@ -888,6 +915,9 @@ LIVE_CSS = r"""
 .posrow label{display:flex;flex-direction:column;font-size:12px;color:var(--muted);gap:3px}
 .posrow input{width:88px;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit}
 .posinfo{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 11px;font-size:12.5px;color:#dce9ff}
+.axishint{display:flex;flex-wrap:wrap;gap:6px 16px;margin:2px 0 10px;font-size:12.5px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 11px;line-height:1.5}
+.ax.x{color:#ff858f;font-weight:650} .ax.y{color:#6fe0aa;font-weight:650} .ax.z{color:#7fc7ff;font-weight:650}
+#posmap{cursor:default}
 button:disabled{opacity:.55;cursor:wait}
 """
 
@@ -932,15 +962,41 @@ LIVE_HTML = r"""<!doctype html>
 
 <section class="panel">
   <h2>เดินสำรวจ: กำหนดตำแหน่งโน้ตบุ๊ก (append 3D data อัตโนมัติ)</h2>
+  <div class="axishint">
+    <span><span class="ax x">X (แดง)</span> = ซ้าย–ขวาบนพื้น (+X)</span>
+    <span><span class="ax y">Y (เขียว)</span> = หน้า–หลังบนพื้น (+Y)</span>
+    <span><span class="ax z">Z (น้ำเงิน)</span> = ความสูง (บันทึกใน observations เท่านั้น ไม่ใช้คำนวณ 2D · ความสูงของแท่งในภาพ 3D = ความแรงสัญญาณ % ไม่ใช่ Z)</span>
+  </div>
   <div class="posrow">
-    <label>x (เมตร)<input id="posX" type="number" step="0.5" value="0"></label>
-    <label>y (เมตร)<input id="posY" type="number" step="0.5" value="0"></label>
-    <label>z (เมตร)<input id="posZ" type="number" step="0.1" value="1"></label>
+    <label><span class="ax x">X (แดง) เมตร</span><input id="posX" type="number" step="0.5" value="0"></label>
+    <label><span class="ax y">Y (เขียว) เมตร</span><input id="posY" type="number" step="0.5" value="0"></label>
+    <label><span class="ax z">Z (น้ำเงิน) เมตร</span><input id="posZ" type="number" step="0.1" value="1"></label>
     <button id="setPos" type="button">📍 ตั้งตำแหน่ง + สแกน</button>
-    <button id="stepBtn" type="button">➡ เดิน +2 ม. (x)</button>
+  </div>
+  <div class="posrow">
+    <button id="stepXm" type="button">← X −2</button>
+    <button id="stepXp" type="button">X +2 →</button>
+    <button id="stepYm" type="button">↓ Y −2</button>
+    <button id="stepYp" type="button">↑ Y +2</button>
+    <button id="stepZm" type="button">Z −0.5</button>
+    <button id="stepZp" type="button">Z +0.5</button>
+    <span class="small muted">ดูทิศแกนจากลูกศรสีในภาพ 3D ด้านบน: +X แดง · +Y เขียว · Z น้ำเงิน (แนวตั้ง) · กดแล้วระบบสแกน + append ทันที</span>
   </div>
   <div class="posinfo" id="posInfo">—</div>
   <p class="small muted" style="margin-bottom:0">โน้ตบุ๊กไม่มี GPS — คุณกำหนดระยะเดินเองเป็นเมตร (สมมติฐานพื้นราบ) ทุกครั้งที่ย้ายตำแหน่งแล้วกดตั้งตำแหน่ง ระบบสแกน Wi-Fi แล้ว <b>append ข้อมูลจุดนั้นลงไฟล์ observations (3D data) ให้เอง</b> · เมื่อมี ≥ 3 จุดต่างกัน จะประมาณตำแหน่ง AP (x, y) จากแบบจำลอง log-distance · ไฟล์ observations อาจมี SSID/BSSID แนะนำเก็บเป็นส่วนตัว (ignored ใน git)</p>
+</section>
+
+<section class="panel">
+  <h2>📍 จุดเดิม → จุดใหม่ บนแผนที่ X–Y (เมตร)</h2>
+  <div class="canvasbox"><canvas id="posmap"></canvas></div>
+  <div class="legend" style="margin-top:8px">
+    <span><span class="dot" style="background:#48d597"></span>จุดใหม่ (ตำแหน่งปัจจุบัน)</span>
+    <span><span class="dot" style="background:#ffc46b"></span>จุดเดิม (ตำแหน่งก่อนหน้า)</span>
+    <span><span class="dot" style="background:#57b6ff"></span>จุดที่เคยบันทึกทั้งหมด (observations)</span>
+    <span><span class="dot" style="background:#ff6b7a"></span>แกน X</span>
+    <span><span class="dot" style="background:#48d597"></span>แกน Y</span>
+    <span class="muted">มุมมองจากด้านบน: +X ชี้ขวา · +Y ชี้ขึ้น · เส้นกริดทุก 2 ม. · แถบสเกลมุมขวาบน = ระยะทาง (ม.) · จุดฟ้า = จุดที่บันทึกไว้</span>
+  </div>
 </section>
 
 <section class="panel">
@@ -1001,8 +1057,9 @@ LIVE_JS = r"""
   const posY = document.getElementById('posY');
   const posZ = document.getElementById('posZ');
   const posInfo = document.getElementById('posInfo');
+  const posMap = document.getElementById('posmap');
+  const posMapCtx = posMap ? posMap.getContext('2d') : null;
   const setPosBtn = document.getElementById('setPos');
-  const stepBtn = document.getElementById('stepBtn');
   const refreshBtn = document.getElementById('refreshBtn');
   const resetBtn = document.getElementById('resetView');
   const footTime = document.getElementById('footTime');
@@ -1100,6 +1157,15 @@ LIVE_JS = r"""
       ctx.strokeStyle = 'rgba(120,150,200,0.10)';
       ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
     }
+    // ring radius labels (signal-model metres)
+    ctx.font = '10.5px "Segoe UI", Tahoma, sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(154,168,194,0.88)';
+    for (let k = 1; k <= 4; k++){
+      const rr = KMAX * k / 4;
+      const lp = project(Math.cos(0.34) * rr, Math.sin(0.34) * rr, 0);
+      ctx.fillText(rr.toFixed(1) + ' ม.', lp[0] + 4, lp[1] - 3);
+    }
     // radar sweep line
     if (sweepEl.checked){
       state.sweep += 0.022;
@@ -1134,6 +1200,32 @@ LIVE_JS = r"""
     ctx.font = 'bold 13px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
     ctx.textAlign = 'left'; ctx.fillStyle = '#ffd88f';
     ctx.fillText('N ทิศเหนือ (อ้างอิง)', n1[0] + 8, n1[1] - 4);
+
+    // ground axes for position input: +X red, +Y green
+    function groundAxis(ux, uy, color, label, len, neg, dash){
+      const a = project(0, 0, 0.02);
+      const b = project(ux * len, uy * len, 0.02);
+      ctx.strokeStyle = color; ctx.lineWidth = neg ? 1.5 : 2.6;
+      if (dash) ctx.setLineDash(dash);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      ctx.setLineDash([]);
+      if (!neg){
+        const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(b[0], b[1]);
+        ctx.lineTo(b[0] - 10 * Math.cos(ang - 0.42), b[1] - 10 * Math.sin(ang - 0.42));
+        ctx.lineTo(b[0] - 10 * Math.cos(ang + 0.42), b[1] - 10 * Math.sin(ang + 0.42));
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.font = (neg ? '11px ' : 'bold 12.5px ') + '"Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+      ctx.textAlign = 'left'; ctx.fillStyle = color;
+      ctx.fillText(label, neg ? (b[0] - 16) : (b[0] + 7), neg ? (b[1] + 15) : (b[1] - 6));
+    }
+    groundAxis(1, 0, '#ff6b7a', '+X (แดง) เมตร', 4.8, false, null);
+    groundAxis(-1, 0, 'rgba(255,107,122,0.6)', '−X', 2.2, true, [4, 4]);
+    groundAxis(0, 1, '#48d597', '+Y (เขียว) เมตร', 4.8, false, null);
+    groundAxis(0, -1, 'rgba(72,213,151,0.6)', '−Y', 2.2, true, [4, 4]);
 
     // bars (smoothly animated)
     const list = [];
@@ -1174,9 +1266,34 @@ LIVE_JS = r"""
       ctx.fillText((nd.net.ssid || '(hidden)') + '  ' + Math.round(nd.pct) + '%', top[0] + 11, top[1] - 5);
       state.tops.push({ bssid: nd.net.bssid, x: top[0], y: top[1] });
     });
+
+    // orientation gizmo (bottom-right): X red, Y green, Z blue
+    const gx = W - 64, gy = H - 66, gl = 34;
+    const cY = Math.cos(yaw), sY = Math.sin(yaw), cE = Math.cos(elev), sE = Math.sin(elev);
+    function gArrow(vx, vy, vz, color, label){
+      const rx = vx * cY - vy * sY, ry = vx * sY + vy * cY;
+      const dx = rx * gl, dy = -(vz * cE + ry * sE) * gl;
+      const ex = gx + dx, ey = gy + dy;
+      ctx.strokeStyle = color; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(gx, gy); ctx.lineTo(ex, ey); ctx.stroke();
+      ctx.fillStyle = color; ctx.beginPath(); ctx.arc(ex, ey, 2.8, 0, Math.PI * 2); ctx.fill();
+      ctx.font = 'bold 12px "Segoe UI", Tahoma, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(label, gx + dx * 1.34, gy + dy * 1.34);
+      ctx.textBaseline = 'alphabetic';
+    }
+    ctx.beginPath(); ctx.arc(gx, gy, gl + 22, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(11,16,26,0.72)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(120,150,200,0.3)'; ctx.lineWidth = 1; ctx.stroke();
+    gArrow(0, 1, 0, '#48d597', 'Y');
+    gArrow(1, 0, 0, '#ff6b7a', 'X');
+    gArrow(0, 0, 1, '#57b6ff', 'Z');
+
     ctx.font = '11.5px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
-    ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(154,168,194,0.9)';
-    ctx.fillText('วงใน = แรงกว่า · วงนอก = อ่อน (ระยะเชิงสัญญาณ ไม่ใช่ระยะจริง)', 14, H - 14);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(154,168,194,0.92)';
+    ctx.fillText('พื้น: +X แดง (ซ้าย–ขวา) · +Y เขียว (หน้า–หลัง) · วงแหวน = ระยะเชิงสัญญาณ (ม.) ~1.6/3.1/4.7/6.2 · มุมขวาล่าง = แกน X/Y/Z', 14, H - 26);
+    ctx.fillText('แนวตั้งของแท่ง = ความแรง (%) ไม่ใช่ Z · วงใน = แรงกว่า · วงนอก = อ่อน · Z = ความสูง (บันทึกในไฟล์เท่านั้น)', 14, H - 11);
   }
 
   function loop(){ draw(); window.requestAnimationFrame(loop); }
@@ -1273,16 +1390,154 @@ LIVE_JS = r"""
     });
   }
 
+  function drawPosMap(d){
+    if (!posMap || !posMapCtx) return;
+    const c2 = posMapCtx;
+    const w = Math.max(460, posMap.parentElement.clientWidth || 700);
+    const h = 285;
+    const dpr = window.devicePixelRatio || 1;
+    const pw = Math.floor(w * dpr), ph = Math.floor(h * dpr);
+    if (posMap.width !== pw || posMap.height !== ph){
+      posMap.width = pw; posMap.height = ph;
+      posMap.style.height = h + 'px';
+    }
+    c2.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c2.clearRect(0, 0, w, h);
+    const cur = d.position || { x: 0, y: 0, z: 1 };
+    const prev = d.previous_position || null;
+    const pts = (d.recorded_points || []).slice();
+    const all = pts.concat([{ x: cur.x, y: cur.y }]);
+    if (prev) all.push({ x: prev.x, y: prev.y });
+    let minx = -4, maxx = 4, miny = -4, maxy = 4;
+    if (all.length){
+      minx = Math.min.apply(null, all.map(function(p){ return p.x; }));
+      maxx = Math.max.apply(null, all.map(function(p){ return p.x; }));
+      miny = Math.min.apply(null, all.map(function(p){ return p.y; }));
+      maxy = Math.max.apply(null, all.map(function(p){ return p.y; }));
+    }
+    const pad = 1.8;
+    const cx = (minx + maxx) / 2, cy = (miny + maxy) / 2;
+    const spanX = Math.max(8, maxx - minx + pad * 2), spanY = Math.max(6, maxy - miny + pad * 2);
+    const scale = Math.min((w - 110) / spanX, (h - 56) / spanY);
+    const ox = w / 2, oy = h / 2 + 4;
+    function sx(x){ return ox + (x - cx) * scale; }
+    function sy(y){ return oy - (y - cy) * scale; }  // top-down map: +Y is up
+    const x0 = Math.ceil((cx - (w / 2 - 55) / scale) / 2) * 2;
+    const x1 = Math.floor((cx + (w / 2 - 55) / scale) / 2) * 2;
+    const y0 = Math.ceil((cy - (h / 2 - 28) / scale) / 2) * 2;
+    const y1 = Math.floor((cy + (h / 2 - 28) / scale) / 2) * 2;
+    c2.lineWidth = 1;
+    c2.font = '10.5px "Segoe UI", Tahoma, sans-serif';
+    for (let gx = x0; gx <= x1; gx += 2){
+      const px = sx(gx);
+      const isAxis = (gx === 0);
+      c2.strokeStyle = isAxis ? 'rgba(255,107,122,0.85)' : 'rgba(120,150,200,0.14)';
+      c2.lineWidth = isAxis ? 2.2 : 1;
+      c2.beginPath(); c2.moveTo(px, 12); c2.lineTo(px, h - 12); c2.stroke();
+      c2.fillStyle = isAxis ? '#ff9aa2' : 'rgba(154,168,194,0.85)';
+      c2.textAlign = 'center'; c2.textBaseline = 'bottom';
+      c2.fillText(gx + 'm', px, h - 6);
+    }
+    for (let gy = y0; gy <= y1; gy += 2){
+      const py = sy(gy);
+      const isAxis = (gy === 0);
+      c2.strokeStyle = isAxis ? 'rgba(72,213,151,0.8)' : 'rgba(120,150,200,0.14)';
+      c2.lineWidth = isAxis ? 2.2 : 1;
+      c2.beginPath(); c2.moveTo(14, py); c2.lineTo(w - 14, py); c2.stroke();
+      c2.fillStyle = isAxis ? '#8be9bf' : 'rgba(154,168,194,0.85)';
+      c2.textAlign = 'left'; c2.textBaseline = 'middle';
+      c2.fillText(gy + 'm', 6, py);
+    }
+    c2.font = 'bold 12px "Segoe UI", Tahoma, sans-serif';
+    c2.textBaseline = 'middle';
+    c2.textAlign = 'right'; c2.fillStyle = '#ff6b7a';
+    c2.fillText('+X (แดง) →', w - 16, Math.max(18, Math.min(h - 34, sy(0) - 12)));
+    c2.textAlign = 'left'; c2.fillStyle = '#48d597';
+    c2.fillText('+Y (เขียว) ↑', Math.max(44, Math.min(w - 140, sx(0) + 10)), 17);
+    // graphic scale bar (top-right) in real survey metres
+    const nice = [1, 2, 5, 10, 20, 50, 100];
+    let barM = nice[0];
+    for (let i = 0; i < nice.length; i++){
+      barM = nice[i];
+      if (nice[i] * scale >= 74) break;
+    }
+    const barPx = Math.min(Math.max(barM * scale, 30), 160);
+    const barX1 = w - 22, barX0 = barX1 - barPx, barY = 27;
+    c2.fillStyle = 'rgba(11,16,26,0.8)';
+    c2.fillRect(barX0 - 12, 6, barPx + 24, 34);
+    c2.strokeStyle = 'rgba(154,168,194,0.35)'; c2.lineWidth = 1;
+    c2.strokeRect(barX0 - 12, 6, barPx + 24, 34);
+    c2.strokeStyle = '#e8edf7'; c2.lineWidth = 2;
+    c2.beginPath(); c2.moveTo(barX0, barY); c2.lineTo(barX0 + barPx, barY); c2.stroke();
+    c2.beginPath();
+    c2.moveTo(barX0, barY - 5); c2.lineTo(barX0, barY + 5);
+    c2.moveTo(barX0 + barPx, barY - 5); c2.lineTo(barX0 + barPx, barY + 5);
+    c2.stroke();
+    c2.font = 'bold 11px "Segoe UI", Tahoma, sans-serif'; c2.textAlign = 'center'; c2.textBaseline = 'bottom';
+    c2.fillStyle = '#e8edf7';
+    c2.fillText(barM + ' ม.', barX0 + barPx / 2, barY - 4);
+    // compass north arrow (top-left corner of map)
+    const offRad = (((d.compass && d.compass.north_offset_deg) || 0)) * Math.PI / 180;
+    const bx = 40, by = 40, bl = 21;
+    c2.beginPath(); c2.arc(bx, by, 27, 0, Math.PI * 2);
+    c2.fillStyle = 'rgba(11,16,26,0.78)'; c2.fill();
+    c2.strokeStyle = 'rgba(120,150,200,0.35)'; c2.lineWidth = 1; c2.stroke();
+    const ndx = Math.cos(-offRad) * bl, ndy = Math.sin(offRad) * bl;
+    c2.strokeStyle = '#ffc46b'; c2.lineWidth = 2.2;
+    c2.beginPath(); c2.moveTo(bx, by); c2.lineTo(bx + ndx, by + ndy); c2.stroke();
+    c2.fillStyle = '#ffc46b'; c2.beginPath(); c2.arc(bx + ndx, by + ndy, 3.2, 0, Math.PI * 2); c2.fill();
+    c2.font = 'bold 11px "Segoe UI", Tahoma, sans-serif'; c2.textAlign = 'center'; c2.textBaseline = 'middle';
+    c2.fillStyle = '#ffd88f'; c2.fillText('N', bx + Math.cos(-offRad) * (bl + 10), by + Math.sin(offRad) * (bl + 10));
+    // recorded survey points
+    c2.fillStyle = 'rgba(87,182,255,0.85)';
+    pts.forEach(function(p){
+      c2.beginPath(); c2.arc(sx(p.x), sy(p.y), 3.1, 0, Math.PI * 2); c2.fill();
+    });
+    if (prev){
+      const x1 = sx(prev.x), y1 = sy(prev.y), x2 = sx(cur.x), y2 = sy(cur.y);
+      c2.strokeStyle = 'rgba(232,237,247,0.55)'; c2.lineWidth = 1.6; c2.setLineDash([5, 4]);
+      c2.beginPath(); c2.moveTo(x1, y1); c2.lineTo(x2, y2); c2.stroke();
+      c2.setLineDash([]);
+      c2.beginPath(); c2.arc(x1, y1, 6.5, 0, Math.PI * 2);
+      c2.fillStyle = '#182033'; c2.fill();
+      c2.strokeStyle = '#ffc46b'; c2.lineWidth = 2.6; c2.stroke();
+      c2.font = 'bold 12px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+      c2.textAlign = 'left'; c2.textBaseline = 'bottom'; c2.fillStyle = '#ffd88f';
+      c2.fillText('จุดเดิม (' + prev.x + ', ' + prev.y + ', z=' + prev.z + ')', x1 + 10, y1 - 8);
+    }
+    const cxp = sx(cur.x), cyp = sy(cur.y);
+    c2.beginPath(); c2.arc(cxp, cyp, 9, 0, Math.PI * 2); c2.fillStyle = 'rgba(72,213,151,0.25)'; c2.fill();
+    c2.beginPath(); c2.arc(cxp, cyp, 5, 0, Math.PI * 2); c2.fillStyle = '#48d597'; c2.fill();
+    c2.strokeStyle = '#0b101a'; c2.lineWidth = 1.5; c2.stroke();
+    c2.font = 'bold 12.5px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+    c2.textAlign = 'left'; c2.textBaseline = 'bottom'; c2.fillStyle = '#9ff0cb';
+    c2.fillText('จุดใหม่ (' + cur.x + ', ' + cur.y + ', z=' + cur.z + ')', cxp + 11, cyp - 8);
+    if (prev && d.last_move){
+      const mxp = (sx(prev.x) + cxp) / 2, myp = (sy(prev.y) + cyp) / 2;
+      c2.font = '11px "Segoe UI", Tahoma, sans-serif'; c2.textAlign = 'center'; c2.textBaseline = 'top';
+      c2.fillStyle = '#e8edf7';
+      c2.fillText('ขยับ ' + d.last_move.distance_m + ' ม. (Δx ' + (d.last_move.dx >= 0 ? '+' : '') + d.last_move.dx + ', Δy ' + (d.last_move.dy >= 0 ? '+' : '') + d.last_move.dy + ')', mxp, myp + 6);
+    }
+  }
+
   function renderPos(d){
     if (!state.posInit && d.position){
       posX.value = d.position.x; posY.value = d.position.y; posZ.value = d.position.z;
       state.posInit = true;
     }
     const p = d.position || { x: 0, y: 0, z: 0 };
+    const prev = d.previous_position || null;
+    const mv = d.last_move || null;
+    const off = (d.compass && typeof d.compass.north_offset_deg === 'number') ? d.compass.north_offset_deg : 0;
     const rec = d.recording
       ? ('เปิดบันทึกอัตโนมัติ → ' + d.record_path + ' (' + d.recorded_observations + ' observations)')
       : 'ยังไม่เปิดบันทึก (เริ่มเซิร์ฟเวอร์ด้วย --record captures/live_observations.jsonl)';
-    posInfo.textContent = 'ตำแหน่งปัจจุบัน (' + p.x + ', ' + p.y + ', ' + p.z + ') m · ' + rec;
+    let txt = 'จุดใหม่ (ปัจจุบัน) (' + p.x + ', ' + p.y + ', ' + p.z + ') m';
+    if (prev) txt += '  ←  จุดเดิม (' + prev.x + ', ' + prev.y + ', ' + prev.z + ') m';
+    if (mv) txt += ' · ขยับ ' + mv.distance_m + ' ม. (Δx ' + (mv.dx >= 0 ? '+' : '') + mv.dx + ', Δy ' + (mv.dy >= 0 ? '+' : '') + mv.dy + ')';
+    if (!prev) txt += ' · ยังไม่มีจุดเดิม (จะแสดงหลังย้ายตำแหน่งครั้งแรก)';
+    txt += ' · +X = bearing ' + off + '° เทียบเหนือ · ' + rec;
+    posInfo.textContent = txt;
   }
 
   function renderCompass(d){
@@ -1335,6 +1590,7 @@ LIVE_JS = r"""
     renderTable(d);
     renderPos(d);
     renderCompass(d);
+    drawPosMap(d);
     updateHoverInfo();
   }
 
@@ -1416,11 +1672,18 @@ LIVE_JS = r"""
   refreshBtn.addEventListener('click', forceRefresh);
   setPosBtn.addEventListener('click', postPosition);
   saveCompassBtn.addEventListener('click', saveCompass);
-  stepBtn.addEventListener('click', function(){
-    const x = (parseFloat(posX.value) || 0) + 2;
-    posX.value = String(x);
+  function stepPosition(axis, delta){
+    const el = axis === 'x' ? posX : (axis === 'y' ? posY : posZ);
+    const v = (parseFloat(el.value) || 0) + delta;
+    el.value = String(Math.round(v * 100) / 100);
     postPosition();
-  });
+  }
+  document.getElementById('stepXm').addEventListener('click', function(){ stepPosition('x', -2); });
+  document.getElementById('stepXp').addEventListener('click', function(){ stepPosition('x', 2); });
+  document.getElementById('stepYm').addEventListener('click', function(){ stepPosition('y', -2); });
+  document.getElementById('stepYp').addEventListener('click', function(){ stepPosition('y', 2); });
+  document.getElementById('stepZm').addEventListener('click', function(){ stepPosition('z', -0.5); });
+  document.getElementById('stepZp').addEventListener('click', function(){ stepPosition('z', 0.5); });
   resetBtn.addEventListener('click', function(){ yaw = 0.6; elev = 0.92; zoomScale = 1; });
   autoRotateEl.addEventListener('change', function(){});
   canvas.addEventListener('mousedown', function(e){ dragging = true; lx = e.clientX; ly = e.clientY; canvas.style.cursor = 'grabbing'; });
@@ -1449,7 +1712,7 @@ LIVE_JS = r"""
     zoomScale = Math.max(0.5, Math.min(3.0, zoomScale * (e.deltaY < 0 ? 1.1 : 0.9)));
   }, { passive: false });
   canvas.addEventListener('mouseleave', function(){ state.hover = null; updateHoverInfo(); });
-  window.addEventListener('resize', function(){ resize(); });
+  window.addEventListener('resize', function(){ resize(); if (state.data) drawPosMap(state.data); });
 
   resize();
   poll();
