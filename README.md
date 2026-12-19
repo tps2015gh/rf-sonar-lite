@@ -81,13 +81,14 @@ py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt
 - **แกน X/Y/Z + สเกลระยะทางชัดเจน:** ในภาพ 3D มีลูกศรพื้น **+X แดง (ซ้าย–ขวา)**, **+Y เขียว (หน้า–หลัง)**, แกน **−X/−Y** เส้นประ, วงแหวนมีป้ายระยะเชิงสัญญาณ `1.6 / 3.1 / 4.7 / 6.2 ม.`, มุมขวาล่างมี gizmo **X/Y/Z** หมุนตามมุมมอง (Z น้ำเงิน = ความสูง ใช้บันทึกเท่านั้น · ความสูงของแท่ง = ความแรง % ไม่ใช่ Z)
 - **จุดเดิม → จุดใหม่:** มีแผนที่ X–Y มุมมองด้านบน (`#posmap`) แสดง **จุดเดิม** (วงแหวนสีส้ม + พิกัด), **จุดใหม่** (จุดเขียว + พิกัด), ลูกศร/ระยะที่ขยับ `Δx, Δy, กี่เมตร`, จุดสำรวจทั้งหมดสีฟ้า, เส้นกริดทุก 2 ม. พร้อมเลขระยะ, **แถบสเกลระยะทาง (ม.)** มุมขวาบน และเข็ม N — ค่าเหล่านี้อยู่ใน `/api/status` เป็น `previous_position`, `last_move`, `recorded_points`
 - **เดินย้ายโน้ตบุ๊ก → คลิกแผนที่ 2D → ข้อมูล 3D เพิ่มเอง:** ในหน้าเว็บ **คลิกบนแผนที่ X–Y (`#posmap`)** ตรงตำแหน่งที่คุณอยู่ (snap 0.5 ม. เปิด/ปิดได้) — ไม่มีช่องพิมพ์ x/y/z และไม่มีปุ่มเดิน ลูกศรแล้ว ระบบจะสแกนแล้ว **append observation `(x, y, z)` ลงไฟล์ `--record` ให้อัตโนมัติ** ทุกครั้ง (z ใช้ค่าปัจจุบัน/ค่าเริ่มต้น 1.0 ม. — กำหนด z ผ่าน `POST /api/position` ได้ถ้าต้องการ); พอมี **≥ 3 จุดที่ต่างกัน** จะประมาณตำแหน่ง AP `(x, y)` ให้เองในตาราง
-- **Version บนหน้าจอ:** มุมขวาบนมีป้าย **`v1.2.0`** (อ่านจาก `/api/status.version`) และ footer แสดงเวอร์ชันเดียวกัน — กด F5 แล้วดูเลข version เพื่อรู้ว่าอัปเดตหน้าเว็บล่าสุดหรือยัง; CLI: `py rf_sonar.py --version`
-- **Calibrate ระยะทางอุปกรณ์ (มือถือ 1–2 เครื่องเปิด hotspot):** ดูหัวข้อ "Calibrate ระยะทาง" ด้านล่าง — ใส่ระยะจริงที่รู้ → ระบบ fit `Tx`/`n` และแสดงคอลัมน์ **ระยะประมาณ (ม.)** ของทุกอุปกรณ์ในตาราง
+- **Version บนหน้าจอ:** มุมขวาบนมีป้าย **`v1.3.0`** (อ่านจาก `/api/status.version`) และ footer แสดงเวอร์ชันเดียวกัน — กด F5 แล้วดูเลข version เพื่อรู้ว่าอัปเดตหน้าเว็บล่าสุดหรือยัง; CLI: `py rf_sonar.py --version`
+- **วางตำแหน่งอุปกรณ์อ้างอิงบนแผนที่ 2D (AP/hotspot):** เลือกอุปกรณ์ในหัวข้อ Calibrate → ติ๊ก **`📌 โหมดวางตำแหน่งอุปกรณ์อ้างอิง`** → **คลิกตำแหน่งอุปกรณ์บนแผนที่ 2D** → ปักหมุดสีชมพู + ลากเส้นประจากโน้ตบุ๊ก + แสดง **ระยะเรขาคณิต (ม.)** ตรงกับที่คุณวาง (เช่น 0.30 ม.) และ **บันทึกจุดคาลิเบรตอัตโนมัติ**; ตำแหน่งอุปกรณ์เก็บถาวรใน `captures/ap_positions.json` — ในตารางเครือข่าย อุปกรณ์ที่ปักหมุดแล้วจะแสดง **ระยะ (แผนที่)** ก่อน (ไม่ขึ้นกับ RSSI ที่แกว่ง) ส่วนอุปกรณ์ที่ยังไม่ปักหมุดแสดงระยะประมาณจาก RSSI
+- **Calibrate ระยะทางอุปกรณ์ (มือถือ 1–2 เครื่องเปิด hotspot):** ดูหัวข้อ "Calibrate ระยะทาง" ด้านล่าง — ใส่ระยะจริงที่รู้ หรือคลิกวางตำแหน่งอุปกรณ์บนแผนที่ → ระบบ fit `Tx`/`n` และแสดงคอลัมน์ **ระยะ (ม.)** ของทุกอุปกรณ์ในตาราง
 - **API สำหรับโปรแกรมอื่น** (JSON, อ่านอย่างเดียว, เปิด CORS `*`):
 
 | Method & path | คำอธิบาย |
 |---|---|
-| `GET /api/status` | สถานะล่าสุดทั้งหมด: `version`, `ok`, `generated_at`, `scan_interval_s`, `scan_count`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history, distance_m, distance_source), `positions`, `position`, `previous_position`, `last_move` (dx, dy, dz, distance_m), `recorded_points`, `compass`, `calibration`, `recorded_observations` |
+| `GET /api/status` | สถานะล่าสุดทั้งหมด: `version`, `ok`, `generated_at`, `scan_interval_s`, `scan_count`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history, distance_m, distance_source, map_distance_m), `positions`, `position`, `previous_position`, `last_move` (dx, dy, dz, distance_m), `recorded_points`, `compass`, `calibration`, `ap_positions`, `recorded_observations` |
 | `GET /api/status?refresh=1` | สั่งสแกนใหม่ทันทีแล้วคืน JSON สถานะ |
 | `GET /api/health` | health check สั้น ๆ (`ok`, `version`, `last_scan_age_s`, `stale`, `error`) |
 | `GET /api/history` | ประวัติ RSSI ย้อนหลังต่อ BSSID (`series[].history`) |
@@ -96,6 +97,8 @@ py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt
 | `GET /api/calibration` | ดูจุดคาลิเบรต + โมเดล `Tx/n` รวม (`model`) + รายอุปกรณ์ (`models`) + ระยะประมาณใน networks |
 | `POST /api/calibration` | บันทึกจุดคาลิเบรต `{"distance_m":1.0,"bssid":"..","note":"hotspot 1m"}` (ถ้าไม่ระบุ bssid ใช้ตัวที่แรงสุด) → refit + คืนสถานะ |
 | `DELETE /api/calibration` | ล้างจุดคาลิเบรตทั้งหมด → คืนสถานะ |
+| `GET /api/ap-positions` | ตำแหน่งอุปกรณ์อ้างอิงที่ปักหมุดบนแผนที่ 2D (`devices[]`) |
+| `POST /api/ap-positions` | ปักหมุดอุปกรณ์ `{"bssid":"...","x":0.3,"y":0.0}` → บันทึก + คาลิเบรตระยะเรขาคณิตจากตำแหน่งโน้ตบุ๊กอัตโนมัติ + คืนสถานะ |
 | `GET /api/stream` | Server-Sent Events (`event: status` + JSON ทุกครั้งที่สแกน, heartbeat ทุก ~10 วิ) |
 | `POST /api/refresh` | สั่งสแกนใหม่ทันที (คืน JSON สถานะ) |
 | `POST /api/position` | ตั้งตำแหน่งโน้ตบุ๊ก `{"x":2,"y":0,"z":1}` → สแกน + append observation + คืนสถานะ (UI ใช้การคลิกแผนที่ 2D แทน) |
@@ -153,8 +156,9 @@ print(status["summary"]["network_count"], status["networks"][0]["ssid"], status[
 
 1. เปิด **hotspot มือถือ** 1 เครื่อง (หรือ **2 เครื่องยิ่งดี** — ไว้เทียบ/คาลิเบรตแยกแต่ละเครื่อง เพราะ Tx ของ hotspot แต่ละรุ่นต่างกัน) ให้โน้ตบุ๊กมองเห็นใน netsh (เชื่อมต่อหรือไม่เชื่อมก็ได้)
 2. วางมือถือห่างจากโน้ตบุ๊กตามระยะที่วัดได้จริง เช่น **1 ม.** → ในหน้าเว็บหัวข้อ `📏 Calibrate ระยะทางอุปกรณ์` เลือกอุปกรณ์ + ใส่ระยะจริง → กด `📏 บันทึกจุดคาลิเบรต` (หรือ `POST /api/calibration`)
-3. ทำซ้ำที่ **2 ม. / 3 ม.** (อย่างน้อย 2 ระยะที่ต่างกัน) → ระบบ fit **Tx (dBm ที่ 1 ม.)** และ **n** (path-loss exponent) ให้อัตโนมัติ + แสดง RMSE; ถ้ามีระยะเดียวจะใช้ `n = 2.8` คงที่แล้วแก้ Tx
-4. ดูคอลัมน์ **ระยะประมาณ (ม.)** ในตารางเครือข่าย: ถ้าอุปกรณ์นั้นมีโมเดลรายเครื่อง (`distance_source: "device"`) จะใช้ก่อน ไม่งั้นใช้โมเดลรวม (`global`); สูตรย้อนกลับ `d = 10^((Tx − RSSI)/(10n))`
+3. ทำซ้ำที่ **2 ม. / 3 ม.** (อย่างน้อย 2 ระยะที่ต่างกัน) → ระบบ fit **Tx (dBm ที่ 1 ม.)** และ **n** (path-loss exponent) ให้อัตโนมัติ + แสดง RMSE; ถ้ามีระยะเดียวจะใช้ `n = 2.8` คงที่แล้วแก้ Tx · ถ้า fit แล้วได้ n นอกช่วง **1.6–5.0** (เช่น ระยะ 0.3 ม. กับ 1 ม. แต่ RSSI ต่างกันแค่ 2 dB จาก near-field/quantisation) ระบบจะไม่เชื่อ slope นั้นและถอยไปใช้ `n = 2.8` แทน เพื่อไม่ให้ระยะพุ่งผิดปกติ
+   - **ทางลัด:** ติ๊ก `📌 โหมดวางตำแหน่งอุปกรณ์อ้างอิง` ที่แผนที่ 2D → เลือกอุปกรณ์ → คลิกตำแหน่งอุปกรณ์ → ระบบคำนวณ **ระยะเรขาคณิตจากโน้ตบุ๊กถึงอุปกรณ์ที่ปักหมุด** แล้วบันทึกเป็นจุดคาลิเบรตให้อัตโนมัติ (ตรงกับตำแหน่งที่ตั้ง ไม่ขึ้นกับ RSSI แกว่ง)
+4. ดูคอลัมน์ **ระยะ (ม.)** ในตารางเครือข่าย: ถ้าอุปกรณ์ถูกปักหมุดบนแผนที่ (`map_distance_m`) จะแสดง **ระยะ (แผนที่)** = ระยะเรขาคณิตจากตำแหน่งโน้ตบุ๊กปัจจุบันถึงหมุด (เช่น 0.30 ม.) — ตรงกับที่คุณตั้งไว้; ถ้ายังไม่ปักหมุดจะแสดง `distance_m` จาก RSSI (`distance_source: "device"` ใช้โมเดลรายเครื่องก่อน, `"global"` ใช้โมเดลรวม) ตามสูตร `d = 10^((Tx − RSSI)/(10n))`
 5. ทุกอย่างบันทึกถาวรใน `captures/calibration.json` (เปลี่ยน path ด้วย `--calibration`) — รีสตาร์ตแล้วโหลดกลับมาใช้ต่อ
 
 > ⚠️ ระยะที่ได้เป็น **ค่าประมาณ** — RSSI แกว่งตามคนเดิน/ประตูปิด/ผนัง/ทิศทางเสา และ hotspot มือถืออาจมี Tx ต่างจาก AP อื่น · ใช้ในพื้นที่ของคุณเอง · อย่างน้อยควรคาลิเบรตด้วยมือถือ 1 เครื่องที่ระยะ 1, 2, 3 ม. ในห้องที่จะใช้จริง
@@ -178,7 +182,7 @@ Start-Process demo\rf_map_3d.html
 py -m unittest discover -s tests -v
 ```
 
-ผลทดสอบบนเครื่องที่พัฒนา: **15 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96–98% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/stream` + `/api/position` + `/api/compass` + `/api/calibration` ผ่าน, append observations เพิ่มทุกครั้งที่คลิก/ย้ายตำแหน่ง, ค่าทิศอ้างอิงและ calibration จำข้ามการรีสตาร์ต) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
+ผลทดสอบบนเครื่องที่พัฒนา: **16 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96–98% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/stream` + `/api/position` + `/api/compass` + `/api/calibration` + `/api/ap-positions` ผ่าน, append observations เพิ่มทุกครั้งที่คลิก/ย้ายตำแหน่ง, ค่าทิศอ้างอิง/calibration/ตำแหน่งอุปกรณ์บนแผนที่จำข้ามการรีสตาร์ต) · demo ประมาณตำแหน่ง AP คลาดเคลื่อน 0–0.7 ม. (ข้อมูล synthetic มี noise 1.4 dB)
 
 ## Commands
 

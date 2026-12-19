@@ -224,6 +224,13 @@ class LiveTests(unittest.TestCase):
         self.assertAlmostEqual(model["tx_dbm"], tx, places=1)
         self.assertAlmostEqual(model["n"], n, places=2)
         self.assertLess(model["rmse_db"], 0.05)
+        # near-field inconsistent points (only 2 dB drop from 0.3 -> 1.0 m) must not fit n<1.6
+        odd = [{"distance_m": 0.3, "rssi_dbm_est": -53.0},
+               {"distance_m": 1.0, "rssi_dbm_est": -55.0}]
+        m2 = rf.fit_path_loss(odd)
+        self.assertFalse(m2["fitted"])
+        self.assertEqual(m2["n"], rf.DEFAULT_PATH_LOSS_N)
+        self.assertIn("fixed n=2.8", m2["method"])
 
         with tempfile.TemporaryDirectory() as tmp:
             cp = Path(tmp) / "calibration.json"
@@ -257,6 +264,31 @@ class LiveTests(unittest.TestCase):
             st2.clear_calibration()
             self.assertFalse(st2.status()["calibration"]["model"]["calibrated"])
 
+    def test_place_reference_device_on_map_auto_calibrates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cal = Path(tmp) / "calibration.json"
+            ap = Path(tmp) / "ap_positions.json"
+            st = rf.EnvironmentState(self._fake_scan, interval=0.5, calibration_path=cal, ap_positions_path=ap)
+            st.refresh()
+            st.update_position(1.0, 0.0, 1.0)
+            res = st.set_ap_position(bssid="00:11:22:33:44:55", x=1.3, y=0.0)
+            self.assertAlmostEqual(res["distance_m"], 0.3, places=2)
+            self.assertTrue(res["calibrated"])
+            self.assertTrue(ap.exists())
+            s = st.status()
+            net = [n for n in s["networks"] if n["bssid"] == "00:11:22:33:44:55"][0]
+            self.assertAlmostEqual(net["distance_m"], 0.3, delta=0.02)
+            self.assertEqual(net["distance_source"], "device")
+            self.assertAlmostEqual(net["map_distance_m"], 0.3, places=2)
+            self.assertEqual(s["calibration"]["points"][-1]["distance_m"], 0.3)
+            self.assertIn("00:11:22:33:44:55", s["ap_positions"])
+            # persists across restart
+            st2 = rf.EnvironmentState(self._fake_scan, interval=0.5, calibration_path=cal, ap_positions_path=ap)
+            self.assertIn("00:11:22:33:44:55", st2.status()["ap_positions"])
+            self.assertTrue(st2.status()["calibration"]["model"]["calibrated"])
+            with self.assertRaises(ValueError):
+                st2.set_ap_position(bssid="00:11:22:33:44:55", x="bad", y=0)
+
     def test_http_api_and_dashboard(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = Path(tmp) / "obs.jsonl"
@@ -276,7 +308,8 @@ class LiveTests(unittest.TestCase):
                     data = json.loads(r.read().decode("utf-8"))
                 for key in ("ok", "summary", "networks", "positions", "position",
                             "previous_position", "last_move", "recorded_points",
-                            "recorded_observations", "scan_interval_s"):
+                            "recorded_observations", "scan_interval_s", "ap_positions",
+                            "calibration"):
                     self.assertIn(key, data)
                 self.assertGreaterEqual(data["scan_count"], 1)
                 self.assertEqual(len(data["networks"]), 3)
@@ -296,8 +329,10 @@ class LiveTests(unittest.TestCase):
                 self.assertIn("id=\"posmap\"", html)
                 self.assertIn("id=\"posSnap\"", html)
                 self.assertIn("id=\"calNet\"", html)
+                self.assertIn("id=\"placeApMode\"", html)
                 self.assertIn("id=\"appVersion\"", html)
                 self.assertIn("/api/calibration", html)
+                self.assertIn("/api/ap-positions", html)
                 self.assertIn("/api/status", html)
                 self.assertIn("/api/compass", html)
                 self.assertIn("/api/stream", html)
@@ -352,6 +387,16 @@ class LiveTests(unittest.TestCase):
                 self.assertIsNotNone(d["last_move"])
                 self.assertGreaterEqual(d["recorded_observations"], 2)
 
+                req = urllib.request.Request(
+                    base + "/api/ap-positions",
+                    data=json.dumps({"bssid": "00:11:22:33:44:55", "x": 3.3, "y": 1.0}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    ap_d = json.loads(r.read().decode("utf-8"))
+                self.assertIn("00:11:22:33:44:55", ap_d["ap_positions"])
+                self.assertAlmostEqual(ap_d["ap_positions"]["00:11:22:33:44:55"]["x"], 3.3)
+                self.assertTrue(ap_d["calibration"]["model"]["calibrated"])
+                self.assertAlmostEqual(ap_d["calibration"]["points"][-1]["distance_m"], 0.3, places=2)
                 req = urllib.request.Request(base + "/api/refresh", data=b"", method="POST")
                 with urllib.request.urlopen(req, timeout=5) as r:
                     d = json.loads(r.read().decode("utf-8"))

@@ -30,13 +30,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 DEFAULT_TX_DBM = -55.0      # approx dBm at 1 m (in this tool's percent->dBm scale)
 DEFAULT_PATH_LOSS_N = 2.8   # path-loss exponent (2 = free space, 3-4 indoors)
 DEFAULT_OBS = Path("captures/observations.jsonl")
 DEFAULT_REPORT = Path("rf_map_3d.html")
 DEFAULT_COMPASS = Path("captures/compass.json")
 DEFAULT_CALIBRATION = Path("captures/calibration.json")
+DEFAULT_AP_POSITIONS = Path("captures/ap_positions.json")
 
 SSID_RE = re.compile(r"^\s*SSID\s+\d+\s*:\s*(.*)$")
 BSSID_RE = re.compile(r"^\s*BSSID\s+\d+\s*:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
@@ -685,8 +686,12 @@ def fit_path_loss(points, base_n: float = DEFAULT_PATH_LOSS_N):
     n_fit = float(base_n)
     if uniq >= 2 and denom > 1e-9:
         slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / denom
-        if slope < -0.5:  # RSSI must drop with distance
-            n_fit = max(1.2, min(6.0, -slope / 10.0))
+        n_est = -slope / 10.0 if slope < 0 else 0.0
+        # Only accept a physical-ish indoor path-loss exponent; very small RSSI
+        # differences at short range (near-field / quantised %) would otherwise
+        # produce absurd n and wildly unstable distance estimates.
+        if 1.6 <= n_est <= 5.0:
+            n_fit = n_est
             fitted = True
     tx = sum(y + 10.0 * n_fit * x for x, y in zip(xs, ys)) / npts
     errs = [(tx - 10.0 * n_fit * x) - y for x, y in zip(xs, ys)]
@@ -694,7 +699,7 @@ def fit_path_loss(points, base_n: float = DEFAULT_PATH_LOSS_N):
     if fitted:
         method = f"fitted Tx & n from {npts} points ({uniq} distances)"
     elif uniq >= 2:
-        method = f"fixed n={base_n:g} (RSSI did not drop with distance)"
+        method = f"fixed n={base_n:g} (fitted n outside 1.6–5.0 or RSSI did not drop with distance)"
     else:
         method = f"single distance — Tx solved with fixed n={base_n:g} (add >=2 distances for full fit)"
     return {
@@ -753,13 +758,44 @@ def load_calibration(path):
             "models": build_calibration_models(pts)}
 
 
+def load_ap_positions(path):
+    """Load manually placed device/AP positions on the 2D map (bssid -> {x, y})."""
+    out = {}
+    if path is not None:
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            items = raw.get("devices") if isinstance(raw, dict) and "devices" in raw else raw
+            if isinstance(items, dict):
+                items = [dict(v, bssid=v.get("bssid", k)) for k, v in items.items() if isinstance(v, dict)]
+            if isinstance(items, list):
+                for p in items:
+                    if not isinstance(p, dict):
+                        continue
+                    try:
+                        x = float(p.get("x"))
+                        y = float(p.get("y"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        continue
+                    b = str(p.get("bssid", "")).lower()
+                    if not b:
+                        continue
+                    out[b] = {"bssid": b, "ssid": str(p.get("ssid", "")), "x": round(x, 2),
+                              "y": round(y, 2), "ts": p.get("ts")}
+        except Exception:  # noqa: BLE001
+            out = {}
+    return out
+
+
 class EnvironmentState:
     """Thread-safe live Wi-Fi environment state (latest scan, history, 3D data)."""
 
     def __init__(self, scan_fn, interval: float = 4.0, obs_path: Path | None = None,
                  record_path: Path | None = None, tx_dbm: float = DEFAULT_TX_DBM,
                  path_loss_n: float = DEFAULT_PATH_LOSS_N, history_len: int = 60,
-                 compass_path: Path | None = None, calibration_path: Path | None = None):
+                 compass_path: Path | None = None, calibration_path: Path | None = None,
+                 ap_positions_path: Path | None = None):
         self.scan_fn = scan_fn
         self.interval = max(0.5, float(interval))
         self.obs_path = obs_path
@@ -774,6 +810,8 @@ class EnvironmentState:
         self.cal_points = cal["points"]
         self.cal_model = cal["model"]
         self.cal_models = cal["models"]
+        self.ap_positions_path = Path(ap_positions_path) if ap_positions_path is not None else None
+        self.ap_positions = load_ap_positions(self.ap_positions_path)
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._stop = threading.Event()
@@ -836,6 +874,66 @@ class EnvironmentState:
                 self.compass_path.parent.mkdir(parents=True, exist_ok=True)
                 self.compass_path.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding="utf-8")
         return dict(c)
+
+    # ---- manually placed reference devices on the 2D map
+    def _save_ap_positions_locked(self):
+        if self.ap_positions_path is None:
+            return
+        self.ap_positions_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {"devices": list(self.ap_positions.values())}
+        self.ap_positions_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def set_ap_position(self, bssid=None, ssid=None, x=None, y=None):
+        """Place a device (e.g., reference phone hotspot) on the 2D map.
+
+        The geometric distance from the current laptop position to the placed
+        device is automatically recorded as a calibration point (using the
+        device's latest RSSI), so the distance shown matches where it was set.
+        """
+        try:
+            xv = float(x)
+            yv = float(y)
+        except (TypeError, ValueError):
+            raise ValueError("x, y must be numbers in metres")
+        if not (math.isfinite(xv) and math.isfinite(yv)):
+            raise ValueError("x, y must be finite numbers")
+        with self._lock:
+            net = None
+            if bssid:
+                for n in self.networks:
+                    if n["bssid"].lower() == str(bssid).lower():
+                        net = n
+                        break
+            elif ssid:
+                for n in self.networks:
+                    if n.get("ssid") == ssid:
+                        net = n
+                        break
+            b = str(bssid or (net or {}).get("bssid") or "").lower()
+            if not b:
+                raise ValueError("provide bssid of the device to place")
+            name = str(ssid or (net or {}).get("ssid") or self.ap_positions.get(b, {}).get("ssid") or "(device)")
+            rec = {"bssid": b, "ssid": name, "x": round(xv, 2), "y": round(yv, 2),
+                   "ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+            self.ap_positions[b] = rec
+            self._save_ap_positions_locked()
+            dist = math.hypot(rec["x"] - self.position["x"], rec["y"] - self.position["y"])
+            cal_point = None
+            if net is not None and net.get("rssi_dbm_est") is not None and dist > 0.01:
+                cal_point = {
+                    "bssid": b, "ssid": name, "distance_m": round(dist, 3),
+                    "signal_pct": net.get("signal_pct"),
+                    "rssi_dbm_est": round(float(net["rssi_dbm_est"]), 2),
+                    "note": f"placed on 2D map from ({self.position['x']}, {self.position['y']})",
+                    "ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                }
+                self.cal_points.append(cal_point)
+                if len(self.cal_points) > 200:
+                    self.cal_points = self.cal_points[-200:]
+                self._refit_calibration_locked()
+                self._save_calibration_locked()
+            return {"device": dict(rec), "distance_m": round(dist, 3),
+                    "calibrated": cal_point is not None}
 
     # ---- distance calibration (phone hotspot reference)
     def calibration_dict(self):
@@ -1041,6 +1139,13 @@ class EnvironmentState:
                 else:
                     _m, src = self.distance_model_for(n.get("bssid"))
                     item["distance_source"] = src
+                ap = self.ap_positions.get(str(n.get("bssid", "")).lower())
+                if ap is not None:
+                    item["map_distance_m"] = round(math.hypot(
+                        float(ap["x"]) - self.position["x"],
+                        float(ap["y"]) - self.position["y"]), 3)
+                else:
+                    item["map_distance_m"] = None
                 nets.append(item)
             prev_pos = dict(self.previous_position) if self.previous_position else None
             last_move = None
@@ -1076,6 +1181,7 @@ class EnvironmentState:
                 "compass": dict(self.compass),
                 "compass_path": str(self.compass_path) if self.compass_path is not None else None,
                 "calibration": self.calibration_dict(),
+                "ap_positions": {k: dict(v) for k, v in self.ap_positions.items()},
                 "note": ("Wi-Fi RSSI survey (not SONAR/LiDAR): signal %/dBm are estimates; "
                          "AP positions need >=3 survey points and assume a log-distance model."),
             }
@@ -1175,6 +1281,7 @@ LIVE_HTML = r"""<!doctype html>
   <div class="axishint" style="align-items:center">
     <span>👆 <b>คลิกบนแผนที่</b> ตรงบริเวณที่คุณยืน/นั่งอยู่ → ระบบบันทึก <b>x, y</b> (z = 1.0 ม. คงที่) + สแกน Wi-Fi + append observation (3D data) ให้ทันที — <b>ไม่ต้องพิมพ์ x/y และไม่ต้องใช้เข็มทิศ</b></span>
     <label class="small" style="display:inline-flex;flex-direction:row;align-items:center;gap:5px;color:var(--text)"><input type="checkbox" id="posSnap" checked> snap 0.5 ม.</label>
+    <label class="small" style="display:inline-flex;flex-direction:row;align-items:center;gap:5px;color:#ffb3ec"><input type="checkbox" id="placeApMode"> 📌 โหมดวางตำแหน่งอุปกรณ์อ้างอิง (AP/hotspot ที่เลือกในหัวข้อ Calibrate)</label>
     <span class="small muted" id="posHover">ชี้เมาส์บนแผนที่เพื่อดูพิกัด</span>
   </div>
   <div class="canvasbox"><canvas id="posmap"></canvas></div>
@@ -1183,11 +1290,12 @@ LIVE_HTML = r"""<!doctype html>
     <span><span class="dot" style="background:#48d597"></span>จุดใหม่ (ตำแหน่งปัจจุบันที่คลิก)</span>
     <span><span class="dot" style="background:#ffc46b"></span>จุดเดิม (ตำแหน่งก่อนหน้า)</span>
     <span><span class="dot" style="background:#57b6ff"></span>จุดที่เคยบันทึกทั้งหมด (observations)</span>
+    <span><span class="dot" style="background:#ff7ad9"></span>อุปกรณ์อ้างอิงที่วางบนแผนที่ (AP/hotspot) + ระยะจากโน้ตบุ๊ก</span>
     <span><span class="dot" style="background:#ff6b7a"></span>แกน X</span>
     <span><span class="dot" style="background:#48d597"></span>แกน Y</span>
     <span class="muted">มุมมองจากด้านบน: +X ชี้ขวา · +Y ชี้ขึ้น · เส้นกริดทุก 2 ม. · แถบสเกลมุมขวาบน = ระยะทาง (ม.) · N = ทิศอ้างอิง (ไม่บังคับ)</span>
   </div>
-  <p class="small muted" style="margin-bottom:0">วิธีใช้: เลื่อนเมาส์ดูพิกัด → <b>คลิก</b> ตำแหน่งของคุณ (snap 0.5 ม. ช่วยให้คลิกง่าย) → ระบบสแกน Wi-Fi และบันทึกจุดนั้นเป็น observation ใหม่ · จุดสีส้ม = ตำแหน่งเดิม, จุดสีเขียว = ตำแหน่งใหม่, เส้นประ = ระยะที่ขยับ (Δx, Δy) · เมื่อมี ≥ 3 จุดต่างกัน ระบบจะประมาณตำแหน่ง AP (x, y) ให้เอง · ไฟล์ observations อาจมี SSID/BSSID แนะนำเก็บเป็นส่วนตัว (ignored ใน git) · <b>เข็มทิศไม่จำเป็น</b> — ใช้เป็น label ทิศ N และหมุนมุมมองเท่านั้น</p>
+  <p class="small muted" style="margin-bottom:0">วิธีใช้: เลื่อนเมาส์ดูพิกัด → <b>คลิก</b> ตำแหน่งของคุณ (snap 0.5 ม. ช่วยให้คลิกง่าย) → ระบบสแกน Wi-Fi และบันทึกจุดนั้นเป็น observation ใหม่ · จุดสีส้ม = ตำแหน่งเดิม, จุดสีเขียว = ตำแหน่งใหม่, เส้นประ = ระยะที่ขยับ (Δx, Δy) · <b>วางตำแหน่งอุปกรณ์อ้างอิง (AP/hotspot):</b> เลือกอุปกรณ์ในหัวข้อ Calibrate ด้านล่าง → ติ๊ก <b>📌 โหมดวางตำแหน่งอุปกรณ์อ้างอิง</b> → คลิกบนแผนที่ตรงที่ตั้งอุปกรณ์จริง ระบบจะปักหมุดสีชมพู + แสดง <b>ระยะจากโน้ตบุ๊ก (ม.)</b> + บันทึกจุดคาลิเบรตให้อัตโนมัติ · เมื่อมี ≥ 3 จุดต่างกัน ระบบจะประมาณตำแหน่ง AP (x, y) ให้เอง · ไฟล์ observations อาจมี SSID/BSSID แนะนำเก็บเป็นส่วนตัว (ignored ใน git) · <b>เข็มทิศไม่จำเป็น</b> — ใช้เป็น label ทิศ N และหมุนมุมมองเท่านั้น</p>
 </section>
 
 <section class="panel">
@@ -1203,6 +1311,7 @@ LIVE_HTML = r"""<!doctype html>
     <button id="calClear" type="button">🗑 ล้างค่าคาลิเบรต</button>
   </div>
   <div class="posinfo" id="calInfo">—</div>
+  <p class="small muted" style="margin:8px 0 0">💡 <b>คอลัมน์ระยะ (ม.) ในตารางเครือข่าย:</b> ถ้าอุปกรณ์ถูกปักหมุดบนแผนที่ 2D (สีชมพู) จะแสดง <b>ระยะจากแผนที่ (แผนที่)</b> = ระยะเรขาคณิตจากตำแหน่งโน้ตบุ๊ก → ตำแหน่งอุปกรณ์ที่คุณคลิกวาง (ตรงกับที่ตั้งไว้ เช่น 0.30 ม.) · ถ้ายังไม่ปักหมุดจะแสดงระยะประมาณจาก RSSI ล่าสุดกับโมเดล (จะเปลี่ยนตาม RSSI) · อยากได้ระยะตรงตามตำแหน่งจริง: ติ๊ก <b>📌 โหมดวางตำแหน่งอุปกรณ์อ้างอิง</b> ที่แผนที่ 2D ด้านบน เลือกอุปกรณ์ แล้วคลิกตำแหน่งอุปกรณ์ — ระบบใช้ระยะเรขาคณิตเป็นค่าคาลิเบรตอัตโนมัติ</p>
   <div class="tblwrap" style="margin-top:10px"><table>
     <thead><tr><th>#</th><th>SSID</th><th>BSSID</th><th class="num">ระยะจริง (ม.)</th><th class="num">Signal %</th><th class="num">~dBm</th><th>เมื่อ</th><th>หมายเหตุ</th></tr></thead>
     <tbody id="calBody"><tr><td colspan="8" class="muted">ยังไม่มีจุดคาลิเบรต</td></tr></tbody>
@@ -1272,6 +1381,7 @@ LIVE_JS = r"""
   const posMapCtx = posMap ? posMap.getContext('2d') : null;
   const posHover = document.getElementById('posHover');
   const posSnap = document.getElementById('posSnap');
+  const placeApMode = document.getElementById('placeApMode');
   const refreshBtn = document.getElementById('refreshBtn');
   const resetBtn = document.getElementById('resetView');
   const footTime = document.getElementById('footTime');
@@ -1603,9 +1713,13 @@ LIVE_JS = r"""
       hist.appendChild(sparkline(n.history));
       const dist = document.createElement('td');
       dist.className = 'num';
-      if (n.distance_m != null){
+      if (n.map_distance_m != null){
+        dist.textContent = n.map_distance_m.toFixed(2) + ' ม. (แผนที่)';
+        dist.title = 'ระยะเรขาคณิตจากตำแหน่งโน้ตบุ๊ก → อุปกรณ์ที่ปักหมุดบนแผนที่ 2D'
+          + (n.distance_m != null ? ' · ค่าประมาณจาก RSSI ล่าสุด = ' + n.distance_m.toFixed(2) + ' ม.' : '');
+      } else if (n.distance_m != null){
         dist.textContent = n.distance_m.toFixed(2) + ' ม.';
-        if (n.distance_source === 'device') dist.title = 'ใช้โมเดลที่คาลิเบรตเฉพาะอุปกรณ์นี้';
+        if (n.distance_source === 'device') dist.title = 'ใช้โมเดลที่คาลิเบรตเฉพาะอุปกรณ์นี้ (จาก RSSI ล่าสุด)';
         else if (n.distance_source === 'global') dist.title = 'ใช้โมเดลรวม (ยังไม่ได้คาลิเบรตอุปกรณ์นี้โดยตรง)';
       } else {
         dist.className = 'num muted'; dist.textContent = '—';
@@ -1723,6 +1837,30 @@ LIVE_JS = r"""
     pts.forEach(function(p){
       c2.beginPath(); c2.arc(sx(p.x), sy(p.y), 3.1, 0, Math.PI * 2); c2.fill();
     });
+    // manually placed reference devices (AP / phone hotspot)
+    const aps = d.ap_positions || {};
+    Object.keys(aps).forEach(function(b){
+      const ap = aps[b];
+      const ax = sx(ap.x), ay = sy(ap.y);
+      const cx0 = sx(cur.x), cy0 = sy(cur.y);
+      const gdist = Math.hypot(ap.x - cur.x, ap.y - cur.y);
+      c2.strokeStyle = 'rgba(255,122,217,0.8)'; c2.lineWidth = 1.8; c2.setLineDash([6, 4]);
+      c2.beginPath(); c2.moveTo(ax, ay); c2.lineTo(cx0, cy0); c2.stroke(); c2.setLineDash([]);
+      c2.save(); c2.translate(ax, ay); c2.rotate(Math.PI / 4);
+      c2.fillStyle = 'rgba(255,122,217,0.25)'; c2.fillRect(-9, -9, 18, 18);
+      c2.fillStyle = '#ff7ad9'; c2.fillRect(-5.5, -5.5, 11, 11);
+      c2.strokeStyle = '#2a0f24'; c2.lineWidth = 1.5; c2.strokeRect(-5.5, -5.5, 11, 11);
+      c2.restore();
+      c2.font = 'bold 12px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+      c2.textAlign = 'left'; c2.textBaseline = 'bottom'; c2.fillStyle = '#ffc2ef';
+      c2.fillText('📱 ' + (ap.ssid || '(device)') + ' • ' + gdist.toFixed(2) + ' ม.', ax + 12, ay - 8);
+      if (gdist > 0.05){
+        const mx = (ax + cx0) / 2, my = (ay + cy0) / 2;
+        c2.font = '10.5px "Segoe UI", Tahoma, sans-serif'; c2.textAlign = 'center'; c2.textBaseline = 'middle';
+        c2.fillStyle = '#ffd1f4';
+        c2.fillText(gdist.toFixed(2) + ' ม.', mx, my - 8);
+      }
+    });
     if (prev){
       const x1 = sx(prev.x), y1 = sy(prev.y), x2 = sx(cur.x), y2 = sy(cur.y);
       c2.strokeStyle = 'rgba(232,237,247,0.55)'; c2.lineWidth = 1.6; c2.setLineDash([5, 4]);
@@ -1753,7 +1891,8 @@ LIVE_JS = r"""
       c2.stroke();
       c2.font = 'bold 11.5px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
       c2.textAlign = 'left'; c2.textBaseline = 'top'; c2.fillStyle = '#e8edf7';
-      c2.fillText('คลิกที่นี่: (' + state.posPreview.x + ', ' + state.posPreview.y + ') ม.', hx + 13, hy + 5);
+      const pvPrefix = (placeApMode && placeApMode.checked) ? 'วางอุปกรณ์ที่นี่: ' : 'คลิกที่นี่: ';
+      c2.fillText(pvPrefix + '(' + state.posPreview.x + ', ' + state.posPreview.y + ') ม.', hx + 13, hy + 5);
     }
     if (prev && d.last_move){
       const mxp = (sx(prev.x) + cxp) / 2, myp = (sy(prev.y) + cyp) / 2;
@@ -1875,7 +2014,8 @@ LIVE_JS = r"""
     let txt = n.ssid + ' (' + n.bssid + ') · ' + n.signal_pct + '% (~' + n.rssi_dbm_est + ' dBm)';
     if (n.trend_pct != null) txt += ' · เปลี่ยน ' + (n.trend_pct > 0 ? '+' : '') + n.trend_pct + '%';
     txt += ' · ช่อง ' + (n.channel == null ? '?' : n.channel) + ' ' + n.band + ' ' + n.radio;
-    if (n.distance_m != null) txt += ' · ระยะประมาณ ' + n.distance_m.toFixed(2) + ' ม.';
+    if (n.map_distance_m != null) txt += ' · ระยะจากแผนที่ ' + n.map_distance_m.toFixed(2) + ' ม.';
+    else if (n.distance_m != null) txt += ' · ระยะประมาณ ' + n.distance_m.toFixed(2) + ' ม.';
     if (p && p.status === 'ok') txt += ' · ตำแหน่งประมาณ (' + p.x + ', ' + p.y + ') m · RMSE ' + p.rmse_db + ' dB';
     infoEl.textContent = txt;
   }
@@ -2049,7 +2189,9 @@ LIVE_JS = r"""
       const w = posMapToWorld(e);
       if (!w) return;
       state.posPreview = w;
-      if (posHover) posHover.textContent = 'ตำแหน่งที่ชี้: (' + w.x + ', ' + w.y + ') ม. · คลิกเพื่อกำหนดตำแหน่ง + บันทึก';
+      if (posHover) posHover.textContent = (placeApMode && placeApMode.checked)
+        ? ('โหมดวางอุปกรณ์: (' + w.x + ', ' + w.y + ') ม. · คลิกเพื่อปักหมุดอุปกรณ์ + คาลิเบรตระยะอัตโนมัติ')
+        : ('ตำแหน่งที่ชี้: (' + w.x + ', ' + w.y + ') ม. · คลิกเพื่อกำหนดตำแหน่งโน้ตบุ๊ก + บันทึก');
       posHoverRedraw();
     });
     posMap.addEventListener('mouseleave', function(){
@@ -2062,6 +2204,31 @@ LIVE_JS = r"""
       const w = posMapToWorld(e);
       if (!w) return;
       const zUse = (state.data.position && state.data.position.z != null) ? state.data.position.z : 1.0;
+      if (placeApMode && placeApMode.checked){
+        const bssid = calNet && calNet.value ? calNet.value : null;
+        if (!bssid){ if (posHover) posHover.textContent = 'ยังไม่พบอุปกรณ์ให้เลือก — รอสแกนก่อน'; return; }
+        state.posBusy = true;
+        if (posHover) posHover.textContent = 'กำลังวางตำแหน่งอุปกรณ์ (' + w.x + ', ' + w.y + ') ม. …';
+        fetch('/api/ap-positions', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bssid: bssid, x: w.x, y: w.y })
+        }).then(function(r){ return r.ok ? r.json() : null; }).then(function(res){
+          state.posBusy = false;
+          state.posPreview = null;
+          if (res){
+            render(res);
+            const ap = (res.ap_positions || {})[bssid.toLowerCase()];
+            if (ap && posHover){
+              const gd = Math.hypot(ap.x - res.position.x, ap.y - res.position.y);
+              posHover.textContent = 'ปักหมุดอุปกรณ์แล้วที่ (' + ap.x + ', ' + ap.y + ') ม. · ระยะจากโน้ตบุ๊ก ' + gd.toFixed(2) + ' ม. · บันทึกคาลิเบรตอัตโนมัติ';
+            }
+          } else if (posHover) posHover.textContent = 'วางตำแหน่งอุปกรณ์ไม่สำเร็จ';
+        }).catch(function(err){
+          state.posBusy = false;
+          if (posHover) posHover.textContent = 'วางตำแหน่งอุปกรณ์ไม่สำเร็จ: ' + String((err && err.message) || err);
+        });
+        return;
+      }
       state.posBusy = true;
       if (posHover) posHover.textContent = 'กำลังบันทึกตำแหน่ง (' + w.x + ', ' + w.y + ') ม. …';
       postPositionXY(w.x, w.y, zUse).then(function(){
@@ -2072,6 +2239,13 @@ LIVE_JS = r"""
     });
     if (posSnap) posSnap.addEventListener('change', function(){
       state.posPreview = null;
+      if (state.data) drawPosMap(state.data);
+    });
+    if (placeApMode) placeApMode.addEventListener('change', function(){
+      state.posPreview = null;
+      if (posHover) posHover.textContent = placeApMode.checked
+        ? 'โหมดวางอุปกรณ์เปิดอยู่: คลิกบนแผนที่เพื่อปักหมุดอุปกรณ์อ้างอิงที่เลือก (AP/hotspot) + คาลิเบรตระยะอัตโนมัติ'
+        : 'ชี้เมาส์บนแผนที่เพื่อดูพิกัด';
       if (state.data) drawPosMap(state.data);
     });
   }
@@ -2219,6 +2393,11 @@ class LiveHandler(BaseHTTPRequestHandler):
         elif path == "/api/calibration":
             cal = self.env.calibration_dict()
             self._json(200, {"ok": True, **cal})
+        elif path == "/api/ap-positions":
+            with self.env._lock:
+                devs = [dict(v) for v in self.env.ap_positions.values()]
+            self._json(200, {"ok": True, "devices": devs,
+                             "ap_positions": {k: dict(v) for k, v in self.env.ap_positions.items()}})
         elif path == "/api/stream":
             self._stream()
         elif path == "/api":
@@ -2233,6 +2412,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                     "GET /api/calibration": "distance calibration points + fitted Tx/n + per-device models",
                     "POST /api/calibration": "record known distance {distance_m, bssid?/ssid?, note?} and refit",
                     "DELETE /api/calibration": "clear calibration points and model",
+                    "GET /api/ap-positions": "manually placed reference devices on the 2D map",
+                    "POST /api/ap-positions": "place device {bssid, x, y} on 2D map; auto-calibrates distance from current laptop position",
                     "GET /api/stream": "Server-Sent Events stream (event: status)",
                     "POST /api/refresh": "force an immediate scan",
                     "POST /api/position": "set laptop position {x,y,z} (metres), scan and record observation",
@@ -2280,6 +2461,19 @@ class LiveHandler(BaseHTTPRequestHandler):
             note = body.get("note") or (qs.get("note") or [""])[0]
             try:
                 self.env.add_calibration_point(distance_m=raw_dist, bssid=bssid, ssid=ssid, note=note)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, self.env.status())
+            return
+        if path == "/api/ap-positions":
+            body = self._read_json()
+            bssid = body.get("bssid") or (qs.get("bssid") or [None])[0]
+            ssid = body.get("ssid") or (qs.get("ssid") or [None])[0]
+            x = body.get("x", (qs.get("x") or [None])[0])
+            y = body.get("y", (qs.get("y") or [None])[0])
+            try:
+                self.env.set_ap_position(bssid=bssid, ssid=ssid, x=x, y=y)
             except (TypeError, ValueError) as exc:
                 self._json(400, {"error": str(exc)})
                 return
@@ -2355,6 +2549,7 @@ def cmd_serve(args):
     obs_path = Path(obs_arg) if obs_arg else None
     compass_path = Path(args.compass) if getattr(args, "compass", None) else None
     calibration_path = Path(args.calibration) if getattr(args, "calibration", None) else None
+    ap_positions_path = Path(args.ap_positions) if getattr(args, "ap_positions", None) else None
     if args.input:
         in_path = Path(args.input)
 
@@ -2367,7 +2562,7 @@ def cmd_serve(args):
         source = "live Windows 'netsh wlan show networks mode=bssid'"
     env = EnvironmentState(scan_fn, interval=interval, obs_path=obs_path, record_path=record_path,
                            tx_dbm=args.tx_dbm, path_loss_n=args.n, compass_path=compass_path,
-                           calibration_path=calibration_path)
+                           calibration_path=calibration_path, ap_positions_path=ap_positions_path)
     srv = make_server(env, args.host, args.port)
     host, port = srv.server_address[0], srv.server_address[1]
     shown_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
@@ -2522,6 +2717,8 @@ def build_parser():
                    help="file to persist the manual compass reference (default captures/compass.json; '' to disable)")
     v.add_argument("--calibration", default=str(DEFAULT_CALIBRATION),
                    help="file to persist distance-calibration points/models (default captures/calibration.json; '' to disable)")
+    v.add_argument("--ap-positions", default=str(DEFAULT_AP_POSITIONS),
+                   help="file to persist reference devices placed on the 2D map (default captures/ap_positions.json)")
     v.add_argument("--tx-dbm", type=float, default=DEFAULT_TX_DBM)
     v.add_argument("--n", type=float, default=DEFAULT_PATH_LOSS_N)
     v.set_defaults(func=cmd_serve)
