@@ -105,11 +105,42 @@ class StateTests(unittest.TestCase):
         self.assertGreaterEqual(st.status()["scan_count"], 1)
         st.stop()
 
+    def test_new_network_detection_and_combined_timeline(self):
+        base = rf.parse_netsh_networks(SAMPLE.read_text(encoding="utf-8"))
+        current = [base[0]]
+
+        def scan():
+            return list(current)
+
+        st = rf.EnvironmentState(scan, interval=0.5)
+        s1 = st.refresh()
+        self.assertEqual(len(s1["new_networks"]), 1)
+        self.assertTrue(s1["networks"][0]["is_new"])
+        self.assertIsNotNone(s1["networks"][0]["first_seen_at"])
+        s2 = st.refresh()
+        self.assertEqual(s2["new_networks"], [])
+        self.assertFalse(s2["networks"][0]["is_new"])
+        current.append(base[1])
+        s3 = st.refresh()
+        self.assertEqual([n["bssid"] for n in s3["new_networks"]], [base[1]["bssid"]])
+        self.assertEqual([n["bssid"] for n in s3["networks"] if n["is_new"]], [base[1]["bssid"]])
+        tl = st.timeline_dict()
+        self.assertEqual(tl["points"], 3)
+        self.assertEqual(len(tl["times"]), 3)
+        self.assertEqual(len(tl["times_iso"]), 3)
+        self.assertEqual(len(tl["series"]), 2)
+        s0 = [x for x in tl["series"] if x["bssid"] == base[0]["bssid"]][0]
+        s1 = [x for x in tl["series"] if x["bssid"] == base[1]["bssid"]][0]
+        self.assertEqual(s0["values"], [82, 82, 82])
+        self.assertEqual(s1["values"], [None, None, 54])
+        self.assertEqual(s1["ssid"], base[1]["ssid"])
+        self.assertEqual(tl["times"], sorted(tl["times"]))
+
     def test_only_measured_fields_and_no_positions(self):
         st = rf.EnvironmentState(self._fake_scan, interval=0.5)
         s = st.refresh()
         allowed = {"ssid", "bssid", "signal_pct", "rssi_dbm_est", "channel", "band", "radio",
-                   "trend_pct", "history"}
+                   "trend_pct", "history", "is_new", "first_seen_at"}
         for n in s["networks"]:
             self.assertEqual(set(n.keys()), allowed)
         self.assertNotIn("positions", s)
@@ -135,22 +166,33 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual(r.status, 200)
                 data = json.loads(r.read().decode("utf-8"))
             for key in ("ok", "version", "mode", "source", "summary", "networks",
-                        "scan_interval_s", "last_scan_age_s", "stale", "measurement"):
+                        "scan_interval_s", "last_scan_age_s", "stale", "measurement",
+                        "new_networks"):
                 self.assertIn(key, data)
-            self.assertEqual(data["version"], "2.0.0")
+            self.assertEqual(data["version"], "2.1.0")
             self.assertGreaterEqual(data["scan_count"], 1)
             self.assertEqual(len(data["networks"]), 3)
+            self.assertEqual(len(data["new_networks"]), 3)
 
             with urllib.request.urlopen(base + "/api/health", timeout=5) as r:
                 health = json.loads(r.read().decode("utf-8"))
             self.assertTrue(health["ok"])
             self.assertEqual(health["service"], "rf-sonar-lite")
-            self.assertEqual(health["version"], "2.0.0")
+            self.assertEqual(health["version"], "2.1.0")
 
             with urllib.request.urlopen(base + "/api/history", timeout=5) as r:
                 hist = json.loads(r.read().decode("utf-8"))
             self.assertEqual(len(hist["series"]), 3)
             self.assertTrue(all(s["history"] for s in hist["series"]))
+
+            with urllib.request.urlopen(base + "/api/timeline", timeout=5) as r:
+                tl = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(tl["version"], "2.1.0")
+            self.assertGreaterEqual(tl["points"], 1)
+            self.assertEqual(len(tl["times"]), tl["points"])
+            self.assertEqual(len(tl["times_iso"]), tl["points"])
+            self.assertEqual(len(tl["series"]), 3)
+            self.assertTrue(all(len(s["values"]) == tl["points"] for s in tl["series"]))
 
             with urllib.request.urlopen(base + "/api/export.csv", timeout=5) as r:
                 self.assertIn("text/csv", r.headers.get("Content-Type", ""))
@@ -164,7 +206,9 @@ class HttpTests(unittest.TestCase):
                 html = r.read().decode("utf-8")
             for needle in ("<canvas", "id=\"appVersion\"", "id=\"searchBox\"", "id=\"minSig\"",
                            "id=\"csvBtn\"", "id=\"watchNet\"", "id=\"watchThr\"",
-                           "/api/export.csv", "v2.0.0", "no direction, distance, position, wall or people estimation"):
+                           "id=\"timeline\"", "id=\"tlLegend\"", "id=\"newAlertBar\"",
+                           "/api/export.csv", "/api/timeline", "v2.1.0",
+                           "no direction, distance, position, wall or people estimation"):
                 self.assertIn(needle, html)
             for removed in ("posmap", "calNet", "posSnap", "placeApMode", "/api/calibration",
                             "/api/compass", "/api/ap-positions", "/api/position"):
@@ -195,7 +239,7 @@ class HttpTests(unittest.TestCase):
             self.assertTrue(data_line.startswith("data: {"))
             payload = json.loads(data_line[len("data: "):])
             self.assertIn("networks", payload)
-            self.assertEqual(payload["version"], "2.0.0")
+            self.assertEqual(payload["version"], "2.1.0")
         finally:
             st.stop()
             srv.shutdown()
@@ -208,7 +252,7 @@ class HttpTests(unittest.TestCase):
             rc = rf.main(["scan", "--input", str(SAMPLE), "--json", str(out)])
             self.assertEqual(rc, 0)
             data = json.loads(out.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], "2.0.0")
+            self.assertEqual(data["version"], "2.1.0")
             self.assertEqual(len(data["networks"]), 3)
 
 

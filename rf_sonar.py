@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 SSID_RE = re.compile(r"^\s*SSID\s+\d+\s*:\s*(.*)$")
 BSSID_RE = re.compile(r"^\s*BSSID\s+\d+\s*:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
@@ -168,10 +168,12 @@ def summarize_networks(networks):
 class EnvironmentState:
     """Thread-safe live Wi-Fi measurement state (latest scan + RSSI history)."""
 
-    def __init__(self, scan_fn, interval: float = 4.0, history_len: int = 60, source: str = "windows-netsh"):
+    def __init__(self, scan_fn, interval: float = 4.0, history_len: int = 60,
+                 timeline_len: int = 600, source: str = "windows-netsh"):
         self.scan_fn = scan_fn
         self.interval = max(0.5, float(interval))
         self.history_len = max(2, int(history_len))
+        self.timeline_len = max(10, int(timeline_len))
         self.source = source
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -186,6 +188,9 @@ class EnvironmentState:
         self.networks = []
         self.summary = summarize_networks([])
         self._history = {}
+        self.first_seen = {}
+        self.timeline = []
+        self.ssids = {}
 
     def refresh(self):
         error = None
@@ -197,12 +202,22 @@ class EnvironmentState:
         with self._cond:
             now = time.time()
             if error is None:
+                iso_now = dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(timespec="seconds")
+                new_bssids = set()
+                for e in entries:
+                    b = e.get("bssid")
+                    if b and b not in self.first_seen:
+                        new_bssids.add(b)
+                for b in new_bssids:
+                    self.first_seen[b] = iso_now
                 nets = []
                 for e in entries:
                     bssid = e.get("bssid")
                     if not bssid:
                         continue
                     pct = e.get("signal_pct")
+                    ssid = e.get("ssid") or "(hidden)"
+                    self.ssids[bssid] = ssid
                     hist = self._history.setdefault(bssid, [])
                     prev = hist[-1] if hist else None
                     if pct is not None:
@@ -211,7 +226,7 @@ class EnvironmentState:
                         if len(hist) > self.history_len:
                             del hist[:-self.history_len]
                     nets.append({
-                        "ssid": e.get("ssid") or "(hidden)",
+                        "ssid": ssid,
                         "bssid": bssid,
                         "signal_pct": pct,
                         "rssi_dbm_est": e.get("rssi_dbm_est"),
@@ -220,15 +235,22 @@ class EnvironmentState:
                         "radio": e.get("radio") or "",
                         "trend_pct": (pct - prev) if (pct is not None and prev is not None) else None,
                         "history": list(hist),
+                        "is_new": bssid in new_bssids,
+                        "first_seen_at": self.first_seen.get(bssid),
                     })
                 # keep only currently visible BSSIDs in history
                 visible = {n["bssid"] for n in nets}
                 self._history = {k: v for k, v in self._history.items() if k in visible}
+                # combined time-series snapshot (all networks, timestamped)
+                vals = {n["bssid"]: n["signal_pct"] for n in nets if n["signal_pct"] is not None}
+                self.timeline.append({"t": round(now, 3), "iso": iso_now, "values": vals})
+                if len(self.timeline) > self.timeline_len:
+                    del self.timeline[:-self.timeline_len]
                 self.networks = nets
                 self.summary = summarize_networks(nets)
                 self.scan_count += 1
                 self.last_scan_epoch = now
-                self.last_scan_iso = dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(timespec="seconds")
+                self.last_scan_iso = iso_now
                 self.last_error = None
             else:
                 self.last_error = error
@@ -262,8 +284,41 @@ class EnvironmentState:
                 "error": self.last_error,
                 "summary": dict(self.summary),
                 "networks": nets,
+                "new_networks": [
+                    {"bssid": n["bssid"], "ssid": n["ssid"], "signal_pct": n["signal_pct"]}
+                    for n in self.networks if n.get("is_new")
+                ],
                 "measurement": ("Measured Windows Wi-Fi RSSI (netsh): signal %, estimated dBm, channel, band, radio. "
                                 "No direction, distance, position, wall or people detection."),
+            }
+
+    def timeline_dict(self):
+        """Combined timeline of all networks: times[] + series[].values aligned by index."""
+        with self._lock:
+            times = [p["t"] for p in self.timeline]
+            times_iso = [p["iso"] for p in self.timeline]
+            bssids = []
+            seen = set()
+            for p in self.timeline:
+                for b in p["values"]:
+                    if b not in seen:
+                        seen.add(b)
+                        bssids.append(b)
+            series = [{
+                "bssid": b,
+                "ssid": self.ssids.get(b, "(hidden)"),
+                "values": [p["values"].get(b) for p in self.timeline],
+            } for b in bssids]
+            return {
+                "ok": True,
+                "service": "rf-sonar-lite",
+                "version": APP_VERSION,
+                "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "interval_s": self.interval,
+                "points": len(self.timeline),
+                "times": times,
+                "times_iso": times_iso,
+                "series": series,
             }
 
     def wait_for_update(self, last_seq, timeout: float = 15.0):
@@ -340,6 +395,8 @@ button{cursor:pointer} button:hover{border-color:var(--accent)} button:disabled{
 .alertbar.ok{display:block;background:rgba(72,213,151,.13);color:var(--good);border:1px solid rgba(72,213,151,.35)}
 .alertbar.warn{display:block;background:rgba(255,196,107,.14);color:var(--warn);border:1px solid rgba(255,196,107,.4)}
 .alertbar.bad{display:block;background:rgba(255,107,122,.15);color:var(--bad);border:1px solid rgba(255,107,122,.4)}
+.alertbar.info{display:block;background:rgba(87,182,255,.14);color:#9bd4ff;border:1px solid rgba(87,182,255,.42)}
+#timeline{cursor:default}
 .canvasbox{position:relative;background:#0b101a;border:1px solid var(--line);border-radius:10px;overflow:hidden}
 canvas{display:block;width:100%;cursor:grab}
 .legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;color:var(--muted);font-size:12px}
@@ -373,6 +430,7 @@ HTML_PAGE = r"""<!doctype html>
 <div class="cards" id="cards"></div>
 
 <div class="viewer">
+  <div id="newAlertBar" class="alertbar"></div>
   <div id="alertBar" class="alertbar"></div>
   <div class="controls">
     <button id="resetView" type="button">↺ รีเซ็ตมุมมอง</button>
@@ -385,7 +443,7 @@ HTML_PAGE = r"""<!doctype html>
     <span><span class="dot" style="background:#b8d563"></span>60–74%</span>
     <span><span class="dot" style="background:#ffc46b"></span>40–59%</span>
     <span><span class="dot" style="background:#ff6b7a"></span>&lt; 40% (อ่อน)</span>
-    <span class="muted">แกนตั้ง = ความแรงสัญญาณ (%) · แกนนอน = รายการอุปกรณ์ (ไม่ใช่ทิศทางหรือระยะทาง)</span>
+    <span class="muted">แกนตั้ง = ความแรงสัญญาณ (%) · แกนนอน = รายการอุปกรณ์ (ไม่ใช่ทิศทางหรือระยะทาง) · 🆕 = เครือข่ายใหม่ที่เพิ่งพบ</span>
   </div>
   <div class="controls" style="margin-top:10px;margin-bottom:0">
     <label class="small muted">⭐ เฝ้าดูเครือข่าย: <select id="watchNet"><option value="">— ไม่เฝ้าดู —</option></select></label>
@@ -399,6 +457,13 @@ HTML_PAGE = r"""<!doctype html>
     <span class="small" id="watchInfo"></span>
   </div>
 </div>
+
+<section class="panel">
+  <h2>📈 กราฟความแรงรวมทุกเครือข่าย <span class="small muted" style="font-weight:400">— แกนนอน = เวลา · แกนตั้ง = ความแรง (%)</span></h2>
+  <div class="canvasbox"><canvas id="timeline"></canvas></div>
+  <div class="legend" id="tlLegend" style="margin-top:8px"></div>
+  <p class="small muted" style="margin-bottom:0">เส้นแต่ละสี = เครือข่าย (BSSID) หนึ่งเส้น · ค่าคือความแรงที่วัดได้ (%) · ช่วงที่ไม่มีเส้น = ไม่เห็นเครือข่ายนั้นในการสแกนช่วงนั้น · เก็บย้อนหลัง 600 จุด (~40 นาทีที่สแกนทุก 4 วิ) ในหน่วยความจำเซิร์ฟเวอร์ (รีสตาร์ตแล้วเริ่มนับใหม่)</p>
+</section>
 
 <section class="panel">
   <h2>เครือข่ายที่ตรวจพบ (<span id="netCount">0</span>)</h2>
@@ -428,6 +493,7 @@ HTML_PAGE = r"""<!doctype html>
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/status?refresh=1 # สั่งสแกนใหม่ทันทีแล้วคืน JSON
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/health         # health check สั้น ๆ (ok, version, stale, last_scan_age_s)
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/history        # ประวัติ RSSI ย้อนหลังต่อ BSSID
+GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/timeline       # กราฟรวมทุกเครือข่าย (เวลา × ความแรง %)
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/export.csv     # ผลสแกนล่าสุดเป็น CSV (มีประวัติ RSSI)
 GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/stream         # Server-Sent Events (push ทุกครั้งที่สแกน)
 POST http://<span id="apiHost">127.0.0.1:8765</span>/api/refresh        # สั่งสแกนใหม่ทันที (คืน JSON สถานะ)</pre>
@@ -463,15 +529,21 @@ JS = r"""
   const watchThr = document.getElementById('watchThr');
   const watchInfo = document.getElementById('watchInfo');
   const alertBar = document.getElementById('alertBar');
+  const newAlertBar = document.getElementById('newAlertBar');
+  const tlCanvas = document.getElementById('timeline');
+  const tlCtx = tlCanvas ? tlCanvas.getContext('2d') : null;
+  const tlLegend = document.getElementById('tlLegend');
   apiHost.textContent = location.host || '127.0.0.1:8765';
 
   let W = 0, H = 520, zoomFit = 50, zoomScale = 1;
   let yaw = 0.55, elev = 0.95;
   let dragging = false, lx = 0, ly = 0;
-  const state = { data: null, error: null, tops: [], hover: null, fetching: false, filter: { q: '', minSig: 0 }, watch: null };
+  const state = { data: null, error: null, tops: [], hover: null, fetching: false, filter: { q: '', minSig: 0 }, watch: null, known: null, newAlerts: [], tl: null };
   try {
     const saved = window.localStorage.getItem('rf_shot_watch');
     if (saved) state.watch = JSON.parse(saved);
+    const knownRaw = window.localStorage.getItem('rf_known_bssids_v1');
+    if (knownRaw) state.known = JSON.parse(knownRaw);
   } catch (e) {}
 
   function resize(){
@@ -542,16 +614,25 @@ JS = r"""
     for (let i = 0; i < nets.length; i++){
       xs.push(nets.length === 1 ? 0 : (-halfSpan + (2 * halfSpan) * i / (nets.length - 1)));
     }
-    // floor plane grid (chart floor — not a physical map)
+    // floor plane grid (chart floor — not a physical map) — clear lines
+    const floorCorners = [project(-5.2, -1.4, 0), project(5.2, -1.4, 0),
+                          project(5.2, 1.4, 0), project(-5.2, 1.4, 0)];
+    ctx.beginPath();
+    ctx.moveTo(floorCorners[0][0], floorCorners[0][1]);
+    for (let i = 1; i < floorCorners.length; i++) ctx.lineTo(floorCorners[i][0], floorCorners[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(60,90,140,0.16)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(150,185,235,0.55)'; ctx.lineWidth = 1.5; ctx.stroke();
     for (let gx = -5; gx <= 5; gx += 1){
-      const a = project(gx, -1.3, 0), b = project(gx, 1.3, 0);
-      ctx.strokeStyle = (gx === 0) ? 'rgba(120,150,200,0.28)' : 'rgba(120,150,200,0.10)';
-      ctx.lineWidth = 1;
+      const a = project(gx, -1.4, 0), b = project(gx, 1.4, 0);
+      ctx.strokeStyle = (gx === 0) ? 'rgba(175,205,250,0.65)' : 'rgba(150,185,235,0.36)';
+      ctx.lineWidth = (gx === 0) ? 1.6 : 1.2;
       ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
     }
     for (let gy = -1; gy <= 1; gy += 1){
-      const a = project(-5.2, gy, 0), b = project(5.2, gy, 0);
-      ctx.strokeStyle = 'rgba(120,150,200,0.10)';
+      const a = project(-5, gy, 0), b = project(5, gy, 0);
+      ctx.strokeStyle = (gy === 0) ? 'rgba(175,205,250,0.50)' : 'rgba(150,185,235,0.36)';
+      ctx.lineWidth = (gy === 0) ? 1.4 : 1.2;
       ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
     }
     // horizontal reference lines for 25 / 50 / 75 / 100 %
@@ -560,11 +641,11 @@ JS = r"""
     for (let k = 1; k <= 4; k++){
       const z = maxH * k / 4;
       const a = project(-5.2, 0, z), b = project(5.2, 0, z);
-      ctx.strokeStyle = 'rgba(120,150,200,0.14)';
-      ctx.setLineDash([3, 4]); ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(160,195,245,0.30)';
+      ctx.setLineDash([4, 4]); ctx.lineWidth = 1.1;
       ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = 'rgba(154,168,194,0.85)';
+      ctx.fillStyle = 'rgba(190,210,240,0.95)';
       ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
       ctx.fillText((k * 25) + '%', b[0] + 6, b[1]);
     }
@@ -685,6 +766,12 @@ JS = r"""
       const tr = document.createElement('tr');
       const ssid = document.createElement('td');
       const b = document.createElement('b'); b.textContent = n.ssid || '(hidden)'; ssid.appendChild(b);
+      if (state.newAlerts.some(function(a){ return a.bssid === n.bssid; })){
+        const badge = document.createElement('span');
+        badge.textContent = ' 🆕 ใหม่';
+        badge.style.cssText = 'color:#8fd0ff;font-size:11px;font-weight:700;margin-left:4px';
+        ssid.appendChild(badge);
+      }
       const bssid = document.createElement('td'); bssid.className = 'mono'; bssid.textContent = n.bssid;
       const sig = document.createElement('td'); sig.className = 'num'; sig.textContent = n.signal_pct == null ? '—' : n.signal_pct + '%';
       const dbm = document.createElement('td'); dbm.className = 'num'; dbm.textContent = n.rssi_dbm_est == null ? '—' : String(n.rssi_dbm_est);
@@ -782,6 +869,162 @@ JS = r"""
     window.setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 500);
   }
 
+  function checkNewNetworks(d){
+    const nets = (d && d.networks) || [];
+    if (!state.known){
+      state.known = {};
+      nets.forEach(function(n){ if (n.bssid) state.known[n.bssid] = 1; });
+      try { window.localStorage.setItem('rf_known_bssids_v1', JSON.stringify(state.known)); } catch (e) {}
+      return;
+    }
+    let changed = false;
+    nets.forEach(function(n){
+      if (n.bssid && !state.known[n.bssid]){
+        state.known[n.bssid] = 1;
+        changed = true;
+        if (!state.newAlerts.some(function(a){ return a.bssid === n.bssid; })){
+          state.newAlerts.push({ bssid: n.bssid, ssid: n.ssid || '(hidden)', pct: n.signal_pct });
+        }
+      }
+    });
+    if (changed){
+      try { window.localStorage.setItem('rf_known_bssids_v1', JSON.stringify(state.known)); } catch (e) {}
+    }
+  }
+
+  function renderNewAlerts(){
+    if (!newAlertBar) return;
+    if (!state.newAlerts.length){
+      newAlertBar.className = 'alertbar'; newAlertBar.style.display = 'none'; newAlertBar.textContent = '';
+      document.title = 'Wi-Fi Signal Monitor — LIVE (rf-sonar-lite)';
+      return;
+    }
+    newAlertBar.className = 'alertbar info';
+    newAlertBar.style.display = 'block';
+    newAlertBar.textContent = '';
+    const span = document.createElement('span');
+    span.textContent = '🆕 พบเครือข่ายใหม่ ' + state.newAlerts.length + ' รายการ: ' + state.newAlerts.map(function(a){
+      return a.ssid + ' (' + a.bssid + ')' + (a.pct == null ? '' : ' ' + a.pct + '%');
+    }).join(' · ');
+    newAlertBar.appendChild(span);
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.textContent = '✓ รับทราบ';
+    btn.style.cssText = 'margin-left:10px;padding:3px 9px;font-size:12px';
+    btn.addEventListener('click', function(){
+      state.newAlerts = [];
+      renderNewAlerts();
+      if (state.data) renderTable(state.data);
+    });
+    newAlertBar.appendChild(btn);
+    document.title = '(ใหม่ ' + state.newAlerts.length + ') Wi-Fi Signal Monitor — LIVE';
+  }
+
+  const TL_COLORS = ['#57b6ff', '#48d597', '#ffc46b', '#ff7ad9', '#b18cff', '#ff6b7a', '#7fe3ff', '#d4e157', '#ff9f43', '#66d9c2'];
+
+  async function fetchTimeline(){
+    try {
+      const r = await fetch('/api/timeline', { cache: 'no-store' });
+      if (!r.ok) return;
+      state.tl = await r.json();
+      drawTimeline();
+    } catch (e) {}
+  }
+
+  function drawTimeline(){
+    if (!tlCanvas || !tlCtx) return;
+    const w = Math.max(460, tlCanvas.parentElement.clientWidth || 800);
+    const h = 300;
+    const dpr = window.devicePixelRatio || 1;
+    if (tlCanvas.width !== Math.floor(w * dpr) || tlCanvas.height !== Math.floor(h * dpr)){
+      tlCanvas.width = Math.floor(w * dpr);
+      tlCanvas.height = Math.floor(h * dpr);
+      tlCanvas.style.height = h + 'px';
+    }
+    const c2 = tlCtx;
+    c2.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c2.clearRect(0, 0, w, h);
+    const L = 48, R = 16, T = 14, B = 30;
+    const pw = w - L - R, ph = h - T - B;
+    c2.font = '11px "Segoe UI", Tahoma, sans-serif';
+    for (let p = 0; p <= 100; p += 25){
+      const y = T + ph - (p / 100) * ph;
+      c2.strokeStyle = (p === 0) ? 'rgba(150,185,235,0.5)' : 'rgba(150,185,235,0.2)';
+      c2.lineWidth = (p === 0) ? 1.4 : 1;
+      c2.beginPath(); c2.moveTo(L, y); c2.lineTo(L + pw, y); c2.stroke();
+      c2.fillStyle = 'rgba(190,210,240,0.92)';
+      c2.textAlign = 'right'; c2.textBaseline = 'middle';
+      c2.fillText(p + '%', L - 8, y);
+    }
+    const tl = state.tl;
+    if (!tl || !tl.times || !tl.times.length){
+      c2.fillStyle = '#9aa8c2'; c2.textAlign = 'center'; c2.textBaseline = 'middle';
+      c2.font = '13px "Segoe UI", "Leelawadee UI", Tahoma, sans-serif';
+      c2.fillText('กำลังรอข้อมูลกราฟ… (จะเริ่มวาดหลังสแกน)', L + pw / 2, T + ph / 2);
+      if (tlLegend) tlLegend.textContent = '';
+      return;
+    }
+    const t0 = tl.times[0], t1 = tl.times[tl.times.length - 1];
+    const span = Math.max(1, t1 - t0);
+    function tx(t){
+      return tl.times.length === 1 ? L + pw / 2 : L + ((t - t0) / span) * pw;
+    }
+    const nTicks = Math.min(4, tl.times.length);
+    c2.fillStyle = 'rgba(190,210,240,0.92)';
+    c2.font = '11px "Segoe UI", Tahoma, sans-serif';
+    c2.textAlign = 'center'; c2.textBaseline = 'top';
+    for (let k = 0; k < nTicks; k++){
+      const idx = nTicks === 1 ? 0 : Math.round(k * (tl.times.length - 1) / (nTicks - 1));
+      const px = tl.times.length === 1 ? tx(tl.times[0]) : tx(tl.times[idx]);
+      c2.strokeStyle = 'rgba(150,185,235,0.16)'; c2.lineWidth = 1;
+      c2.beginPath(); c2.moveTo(px, T); c2.lineTo(px, T + ph); c2.stroke();
+      const label = new Date(tl.times[idx] * 1000).toLocaleTimeString('th-TH', { hour12: false });
+      c2.fillText(label, Math.min(Math.max(px, L + 30), L + pw - 30), T + ph + 8);
+    }
+    const series = tl.series || [];
+    series.forEach(function(s, si){
+      const col = TL_COLORS[si % TL_COLORS.length];
+      c2.strokeStyle = col; c2.lineWidth = 2; c2.lineJoin = 'round'; c2.lineCap = 'round';
+      let i = 0;
+      while (i < s.values.length){
+        while (i < s.values.length && s.values[i] == null) i++;
+        if (i >= s.values.length) break;
+        c2.beginPath();
+        let started = false;
+        while (i < s.values.length && s.values[i] != null){
+          const v = Math.max(0, Math.min(100, s.values[i]));
+          const x = tx(tl.times[i]), y = T + ph - (v / 100) * ph;
+          if (!started){ c2.moveTo(x, y); started = true; } else c2.lineTo(x, y);
+          i++;
+        }
+        c2.stroke();
+      }
+      for (let j = 0; j < s.values.length; j++){
+        if (s.values[j] == null) continue;
+        const isLast = (j === s.values.length - 1) || (s.values[j + 1] == null);
+        if (s.values.length <= 2 || isLast){
+          const v = Math.max(0, Math.min(100, s.values[j]));
+          const x = tx(tl.times[j]), y = T + ph - (v / 100) * ph;
+          c2.fillStyle = col;
+          c2.beginPath(); c2.arc(x, y, 3, 0, Math.PI * 2); c2.fill();
+        }
+      }
+    });
+    if (tlLegend){
+      tlLegend.textContent = '';
+      series.forEach(function(s, si){
+        const col = TL_COLORS[si % TL_COLORS.length];
+        const vals = s.values.filter(function(v){ return v != null; });
+        const lastV = vals.length ? vals[vals.length - 1] : null;
+        const sp = document.createElement('span');
+        const dot = document.createElement('span');
+        dot.className = 'dot'; dot.style.background = col;
+        sp.appendChild(dot);
+        sp.appendChild(document.createTextNode((s.ssid || '(hidden)') + ' (' + s.bssid + ') · ' + (lastV == null ? '—' : lastV + '%')));
+        tlLegend.appendChild(sp);
+      });
+    }
+  }
+
   function updateHoverInfo(){
     const d = state.data;
     if (!state.hover || !d){
@@ -813,6 +1056,8 @@ JS = r"""
       appVerEl.textContent = 'v' + (d.version || '?');
       appVerEl.title = 'rf-sonar-lite version ' + (d.version || '?') + ' · กด F5 เพื่อโหลดหน้าเว็บเวอร์ชันล่าสุด';
     }
+    checkNewNetworks(d);
+    renderNewAlerts();
     renderCards(d);
     renderTable(d);
     renderWatch(d);
@@ -829,6 +1074,7 @@ JS = r"""
       const d = await r.json();
       state.error = null;
       render(d);
+      fetchTimeline();
     } catch (err) {
       state.error = String((err && err.message) || err);
       pill.className = 'pill err'; pill.textContent = 'OFFLINE';
@@ -843,7 +1089,7 @@ JS = r"""
     refreshBtn.textContent = 'กำลังสแกน…';
     try {
       const r = await fetch('/api/refresh', { method: 'POST' });
-      if (r.ok) render(await r.json());
+      if (r.ok){ render(await r.json()); fetchTimeline(); }
     } catch (err) {
       state.error = String((err && err.message) || err);
     } finally {
@@ -906,7 +1152,7 @@ JS = r"""
     draw();
   }, { passive: false });
   canvas.addEventListener('mouseleave', function(){ state.hover = null; updateHoverInfo(); draw(); });
-  window.addEventListener('resize', function(){ resize(); draw(); });
+  window.addEventListener('resize', function(){ resize(); draw(); if (state.tl) drawTimeline(); });
 
   resize();
   poll();
@@ -996,6 +1242,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 "series": [{"bssid": n["bssid"], "ssid": n["ssid"], "history": n["history"]}
                            for n in st["networks"]],
             })
+        elif path == "/api/timeline":
+            self._json(200, self.env.timeline_dict())
         elif path == "/api/export.csv":
             st = self.env.status()
             buf = io.StringIO()
@@ -1016,7 +1264,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 "endpoints": {
                     "GET /api/status": "current measured status JSON (+ ?refresh=1 to scan now)",
                     "GET /api/health": "short health check",
-                    "GET /api/history": "RSSI history per BSSID",
+                    "GET /api/history": "per-BSSID short RSSI history",
+                    "GET /api/timeline": "combined time-series of all networks (time vs signal %)",
                     "GET /api/export.csv": "latest scan as CSV (with RSSI history)",
                     "GET /api/stream": "Server-Sent Events stream (event: status)",
                     "POST /api/refresh": "force an immediate scan",

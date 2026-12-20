@@ -1,10 +1,10 @@
-# rf-sonar-lite v2.0.0 — Wi-Fi Signal Monitor
+# rf-sonar-lite v2.1.0 — Wi-Fi Signal Monitor
 
 **ตรวจวัดและแสดงความแรงสัญญาณ Wi-Fi รอบตัวโน้ตบุ๊กแบบเรียลไทม์ — วัดจริงเท่านั้น**
 
 เครื่องมือ Python (stdlib ล้วน ไม่ต้องติดตั้งอะไรเพิ่ม) อ่านค่าจาก Windows `netsh wlan show networks mode=bssid` แล้วแสดง **SSID / BSSID / ความแรง (%) / ประมาณ dBm / ช่อง / คลื่น / ประเภทวิทยุ** พร้อมประวัติความแรงย้อนหลัง ผ่านหน้าเว็บ 3D แท่งความแรง + API สำหรับโปรแกรมอื่น
 
-> ✅ **เวอร์ชันสะอาด v2.0.0:** เอาฟีเจอร์ที่เป็นการประมาณ/ไม่แน่นอนออกทั้งหมด — ไม่มีคาลิเบรตระยะทาง ไม่มีจุดอ้างอิง/หมุดอุปกรณ์ ไม่มีประมาณตำแหน่ง/ทิศทาง/ระยะทาง/กำแพง/คน · เหลือเฉพาะค่าที่วัดได้จริงและใช้งานง่าย
+> ✅ **เวอร์ชันสะอาด v2.1.0:** เอาฟีเจอร์ที่เป็นการประมาณ/ไม่แน่นอนออกทั้งหมด — ไม่มีคาลิเบรตระยะทาง ไม่มีจุดอ้างอิง/หมุดอุปกรณ์ ไม่มีประมาณตำแหน่ง/ทิศทาง/ระยะทาง/กำแพง/คน · เหลือเฉพาะค่าที่วัดได้จริงและใช้งานง่าย
 
 ## ใช้ง่าย ๆ
 
@@ -18,14 +18,16 @@ py rf_sonar.py
 3. ปิดเซิร์ฟเวอร์: `Ctrl+C`
 
 **เครื่องมือในหน้าเว็บ (ใช้ง่าย):**
+- `🆕 แจ้งเตือนเครือข่ายใหม่` — เมื่อมี BSSID ที่ไม่เคยเห็นมาก่อนโผล่ขึ้นมา จะมีแถบสีฟ้าบอกชื่อ + ป้าย `🆕 ใหม่` ในตาราง (จำรายการที่เคยเห็นไว้ในเบราว์เซอร์; กด `✓ รับทราบ` เพื่อปิด)
+- `📈 กราฟความแรงรวมทุกเครือข่าย` — กราฟเส้นหลายสี: **แกนนอน = เวลา, แกนตั้ง = ความแรง (%)** เก็บย้อนหลัง 600 จุด (~40 นาทีที่สแกนทุก 4 วิ) + legend ค่าล่าสุด (`GET /api/timeline`)
 - `⭐ เฝ้าดูเครือข่าย` — เลือกเครือข่าย + เกณฑ์แจ้งเตือน (หายไปจากสแกน หรือต่ำกว่า 30/40/50/60%) → มีแถบแจ้งเตือนด้านบน + จำค่าไว้ในเบราว์เซอร์
 - `🔍 ค้นหา SSID / BSSID` และ `แสดงเฉพาะ ≥ %` — กรองตารางและกราฟ 3D
 - `⬇ ดาวน์โหลด CSV` — ดึงผลสแกนล่าสุดพร้อมประวัติความแรง (เปิดใน Excel ได้)
-- ป้าย **`v2.0.0`** มุมขวาบน + footer — กด F5 แล้วดูเลข version เพื่อรู้ว่าโหลดหน้าใหม่ล่าสุด
+- ป้าย **`v2.1.0`** มุมขวาบน + footer — กด F5 แล้วดูเลข version เพื่อรู้ว่าโหลดหน้าใหม่ล่าสุด
 
 ## ภาพหน้าจอ
 
-![Wi-Fi Signal Monitor v2.0.0](docs/screenshot-live.png)
+![Wi-Fi Signal Monitor v2.1.0](docs/screenshot-live.png)
 
 ## สิ่งที่วัดได้จริง (และที่แสดง)
 
@@ -38,7 +40,7 @@ py rf_sonar.py
 | Trend / ประวัติ | ผลต่างจากสแกนก่อนหน้า + ค่า RSSI ย้อนหลังต่อ BSSID |
 | สรุป | จำนวนเครือข่าย/SSID, แรงสุด, เฉลี่ย, ช่วง %, จำนวนแบนด์ |
 
-## สิ่งที่เอาออกใน v2.0.0 (clean)
+## สิ่งที่เอาออกใน v2.1.0 (clean)
 
 - ❌ คาลิเบรตระยะทาง (`Tx`/`n`, `calibration.json`) และระยะประมาณจาก RSSI
 - ❌ จุดอ้างอิง/ปักหมุดอุปกรณ์อ้างอิงบนแผนที่ (`ap_positions.json`)
@@ -71,10 +73,11 @@ py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt 
 
 | Method & path | คำอธิบาย |
 |---|---|
-| `GET /api/status` | สถานะล่าสุดทั้งหมด: `version`, `ok`, `source`, `generated_at`, `scan_interval_s`, `scan_count`, `uptime_s`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history) |
+| `GET /api/status` | สถานะล่าสุดทั้งหมด: `version`, `ok`, `source`, `generated_at`, `scan_interval_s`, `scan_count`, `uptime_s`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history, is_new, first_seen_at), `new_networks` (เครือข่ายที่เพิ่งพบครั้งแรก) |
 | `GET /api/status?refresh=1` | สั่งสแกนใหม่ทันทีแล้วคืน JSON |
 | `GET /api/health` | health check สั้น ๆ (`ok`, `version`, `last_scan_age_s`, `stale`, `error`) |
 | `GET /api/history` | ประวัติ RSSI ย้อนหลังต่อ BSSID |
+| `GET /api/timeline` | ข้อมูลกราฟรวมทุกเครือข่าย: `times[]`, `times_iso[]`, `series[]` (`bssid`, `ssid`, `values[]` โดย `null` = ไม่เห็นในการสแกนนั้น) สูงสุด 600 จุด |
 | `GET /api/export.csv` | ผลสแกนล่าสุดเป็น CSV (มีประวัติ RSSI) |
 | `GET /api/stream` | Server-Sent Events (`event: status` + JSON ทุกครั้งที่สแกน, heartbeat ทุก ~10 วิ) |
 | `POST /api/refresh` | สั่งสแกนใหม่ทันที (คืน JSON สถานะ) |
@@ -96,7 +99,7 @@ print(s["version"], s["summary"]["strongest_ssid"], s["summary"]["strongest_sign
 {
   "ok": true,
   "service": "rf-sonar-lite",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "mode": "wifi-signal-monitor",
   "source": "windows-netsh",
   "scan_interval_s": 4.0,
@@ -109,7 +112,9 @@ print(s["version"], s["summary"]["strongest_ssid"], s["summary"]["strongest_sign
               "min_signal_pct": 27, "max_signal_pct": 88, "bands": {"2.4GHz": 3, "5GHz": 2}},
   "networks": [{"ssid": "HomeNet-2.4G", "bssid": "00:1a:2b:3c:4d:01", "signal_pct": 88,
                 "rssi_dbm_est": -56.0, "channel": 6, "band": "2.4GHz", "radio": "802.11n",
-                "trend_pct": 0, "history": [88, 88, 88]}]
+                "trend_pct": 0, "history": [88, 88, 88], "is_new": false,
+                "first_seen_at": "2026-12-20T02:00:01+00:00"}],
+  "new_networks": []
 }
 ```
 
@@ -119,7 +124,7 @@ print(s["version"], s["summary"]["strongest_ssid"], s["summary"]["strongest_sign
 py -m unittest discover -s tests -v
 ```
 
-ผลทดสอบบนเครื่องที่พัฒนา: **10 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~96–98% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/health` + `/api/history` + `/api/export.csv` + `/api/stream` ผ่าน) · เอนด์พอยต์เก่าที่ถูกเอาออกทั้งหมดตอบ 404
+ผลทดสอบบนเครื่องที่พัฒนา: **11 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~93–98% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/health` + `/api/history` + `/api/timeline` + `/api/export.csv` + `/api/stream` ผ่าน; ตรวจการแจ้งเครือข่ายใหม่และกราฟ timeline จากเดโมแล้ว) · เอนด์พอยต์เก่าที่ถูกเอาออกทั้งหมดตอบ 404
 
 ## License (สรุป — ฉบับเต็มดู [LICENSE](LICENSE))
 
