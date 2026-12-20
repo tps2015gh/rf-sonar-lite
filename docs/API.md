@@ -1,4 +1,4 @@
-# rf-sonar-lite v2.2.1 — API Reference
+# rf-sonar-lite v2.2.2 — API Reference
 
 Base URL (ค่าเริ่มต้น): `http://127.0.0.1:8765`
 
@@ -38,7 +38,7 @@ Query: `?refresh=1` (หรือ `true`/`yes`) = สั่ง `refresh()` ก�
 |---|---|---|
 | `ok` | bool | `true` เมื่อสแกนล่าสุดสำเร็จ |
 | `service` | string | `"rf-sonar-lite"` |
-| `version` | string | เวอร์ชัน เช่น `"2.2.1"` |
+| `version` | string | เวอร์ชัน เช่น `"2.2.2"` |
 | `built_with_ai` | string | `"DeepSeek V4.1 Flash 1214 (opencode-go / deepseek-v4.1-flash)"` |
 | `mode` | string | `"wifi-signal-monitor"` |
 | `source` | string | `"windows-netsh"` หรือ `"input-file: <path>"` |
@@ -88,7 +88,7 @@ Query: `?refresh=1` (หรือ `true`/`yes`) = สั่ง `refresh()` ก�
 {
   "ok": true,
   "service": "rf-sonar-lite",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "built_with_ai": "DeepSeek V4.1 Flash 1214 (opencode-go / deepseek-v4.1-flash)",
   "mode": "wifi-signal-monitor",
   "source": "windows-netsh",
@@ -140,7 +140,7 @@ Query: `?refresh=1` (หรือ `true`/`yes`) = สั่ง `refresh()` ก�
 {
   "ok": true,
   "service": "rf-sonar-lite",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "uptime_s": 2.0,
   "scan_count": 1,
   "scan_interval_s": 4.0,
@@ -158,7 +158,7 @@ Query: `?refresh=1` (หรือ `true`/`yes`) = สั่ง `refresh()` ก�
 ```json
 {
   "service": "rf-sonar-lite",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "generated_at": "2026-12-20T01:30:15+00:00",
   "scan_interval_s": 4.0,
   "history_len": 60,
@@ -190,7 +190,7 @@ Query: `?refresh=1` (หรือ `true`/`yes`) = สั่ง `refresh()` ก�
 {
   "ok": true,
   "service": "rf-sonar-lite",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "built_with_ai": "DeepSeek V4.1 Flash 1214 (opencode-go / deepseek-v4.1-flash)",
   "generated_at": "2026-12-20T01:30:15+00:00",
   "interval_s": 4.0,
@@ -263,6 +263,6 @@ curl -s -X POST http://127.0.0.1:8765/api/refresh | jq .
 
 ## Version & Credits
 
-- `version`: อ่านจาก `APP_VERSION` ใน `rf_sonar.py` (ปัจจุบัน `2.2.1`)
+- `version`: อ่านจาก `APP_VERSION` ใน `rf_sonar.py` (ปัจจุบัน `2.2.2`)
 - `built_with_ai`: `DeepSeek V4.1 Flash 1214 (opencode-go / deepseek-v4.1-flash)`
 - License: Business Source License 1.1 — ดู [../LICENSE](../LICENSE)

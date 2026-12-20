@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 AI_MODEL_CREDIT = "DeepSeek V4.1 Flash 1214 (opencode-go / deepseek-v4.1-flash)"
 
 SSID_RE = re.compile(r"^\s*SSID\s+\d+\s*:\s*(.*)$")
@@ -438,8 +438,8 @@ HTML_PAGE = r"""<!doctype html>
   <div class="controls">
     <button id="resetView" type="button">↺ รีเซ็ตมุมมอง</button>
     <label class="small muted">มุมมอง 3D: <select id="projMode">
-      <option value="iso" selected>Isometric (orthographic)</option>
-      <option value="persp">Perspective</option>
+      <option value="iso">Isometric (orthographic)</option>
+      <option value="persp" selected>Perspective</option>
     </select></label>
     <span class="small muted">ลากเพื่อหมุนมุมมอง · ล้อเมาส์เพื่อซูม · ชี้ที่แท่งเพื่อดูรายละเอียด · แท่งเรียงจากซ้าย→ขวาตามความแรง</span>
   </div>

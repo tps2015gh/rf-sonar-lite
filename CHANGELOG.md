@@ -2,6 +2,12 @@
 
 รูปแบบ: [Keep a Changelog](https://keepachangelog.com/) · เวอร์ชันตาม SemVer
 
+## v2.2.2 — 2026-12-20
+
+### Changed
+- เปลี่ยนค่าเริ่มต้นมุมมอง 3D เป็น **Perspective** (โหมด Isometric orthographic ยังเลือกได้ที่ช่อง `มุมมอง 3D`; ค่าเลือกยังจำใน `localStorage` key `rf_proj_mode`)
+- อัปเดต README / คู่มือ / เอกสาร API / ภาพหน้าจอตามค่าเริ่มต้นใหม่
+
 ## v2.2.1 — 2026-12-20
 
 ### Added / Docs
