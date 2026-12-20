@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 SSID_RE = re.compile(r"^\s*SSID\s+\d+\s*:\s*(.*)$")
 BSSID_RE = re.compile(r"^\s*BSSID\s+\d+\s*:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
@@ -434,6 +434,10 @@ HTML_PAGE = r"""<!doctype html>
   <div id="alertBar" class="alertbar"></div>
   <div class="controls">
     <button id="resetView" type="button">↺ รีเซ็ตมุมมอง</button>
+    <label class="small muted">มุมมอง 3D: <select id="projMode">
+      <option value="iso" selected>Isometric (orthographic)</option>
+      <option value="persp">Perspective</option>
+    </select></label>
     <span class="small muted">ลากเพื่อหมุนมุมมอง · ล้อเมาส์เพื่อซูม · ชี้ที่แท่งเพื่อดูรายละเอียด · แท่งเรียงจากซ้าย→ขวาตามความแรง</span>
   </div>
   <div class="canvasbox"><canvas id="scene"></canvas></div>
@@ -518,6 +522,7 @@ JS = r"""
   const scanEvery = document.getElementById('scanEvery');
   const refreshBtn = document.getElementById('refreshBtn');
   const resetBtn = document.getElementById('resetView');
+  const projMode = document.getElementById('projMode');
   const footTime = document.getElementById('footTime');
   const appVerEl = document.getElementById('appVersion');
   const apiHost = document.getElementById('apiHost');
@@ -544,6 +549,8 @@ JS = r"""
     if (saved) state.watch = JSON.parse(saved);
     const knownRaw = window.localStorage.getItem('rf_known_bssids_v1');
     if (knownRaw) state.known = JSON.parse(knownRaw);
+    const savedProj = window.localStorage.getItem('rf_proj_mode');
+    if (savedProj && projMode) projMode.value = savedProj;
   } catch (e) {}
 
   function resize(){
@@ -602,11 +609,18 @@ JS = r"""
     const nets = filterNets(d);
     const zm = zoomFit * zoomScale;
     const cx0 = W / 2, cy0 = H / 2 + 128;
+    const usePersp = !!(projMode && projMode.value === 'persp');
+    const camDist = 15.5;
     function project(x, y, z){
       const c = Math.cos(yaw), s = Math.sin(yaw);
       const rx = x * c - y * s, ry = x * s + y * c;
       const ce = Math.cos(elev), se = Math.sin(elev);
-      return [cx0 + zm * rx, cy0 - zm * (z * ce + ry * se)];
+      const ox = rx, oy = (z * ce + ry * se);
+      if (!usePersp) return [cx0 + zm * ox, cy0 - zm * oy];
+      // perspective: points closer to the camera appear bigger, far ones smaller
+      const depth = Math.max(2.0, camDist + (ry * ce - z * se));
+      const k = camDist / depth;
+      return [cx0 + zm * ox * k, cy0 - zm * oy * k];
     }
     const n = Math.max(nets.length, 1);
     const halfSpan = 4.7;
@@ -1124,6 +1138,10 @@ JS = r"""
     if (state.data) renderWatch(state.data);
   });
   resetBtn.addEventListener('click', function(){ yaw = 0.55; elev = 0.95; zoomScale = 1; draw(); });
+  if (projMode) projMode.addEventListener('change', function(){
+    try { window.localStorage.setItem('rf_proj_mode', projMode.value); } catch (e) {}
+    draw();
+  });
   canvas.addEventListener('mousedown', function(e){ dragging = true; lx = e.clientX; ly = e.clientY; canvas.style.cursor = 'grabbing'; });
   window.addEventListener('mouseup', function(){ dragging = false; canvas.style.cursor = 'grab'; });
   window.addEventListener('mousemove', function(e){
