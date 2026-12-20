@@ -165,11 +165,12 @@ class HttpTests(unittest.TestCase):
             with urllib.request.urlopen(base + "/api/status", timeout=5) as r:
                 self.assertEqual(r.status, 200)
                 data = json.loads(r.read().decode("utf-8"))
-            for key in ("ok", "version", "mode", "source", "summary", "networks",
+            for key in ("ok", "version", "built_with_ai", "mode", "source", "summary", "networks",
                         "scan_interval_s", "last_scan_age_s", "stale", "measurement",
                         "new_networks"):
                 self.assertIn(key, data)
-            self.assertEqual(data["version"], "2.2.0")
+            self.assertEqual(data["version"], "2.2.1")
+            self.assertIn("DeepSeek V4.1 Flash 1214", data["built_with_ai"])
             self.assertGreaterEqual(data["scan_count"], 1)
             self.assertEqual(len(data["networks"]), 3)
             self.assertEqual(len(data["new_networks"]), 3)
@@ -178,7 +179,7 @@ class HttpTests(unittest.TestCase):
                 health = json.loads(r.read().decode("utf-8"))
             self.assertTrue(health["ok"])
             self.assertEqual(health["service"], "rf-sonar-lite")
-            self.assertEqual(health["version"], "2.2.0")
+            self.assertEqual(health["version"], "2.2.1")
 
             with urllib.request.urlopen(base + "/api/history", timeout=5) as r:
                 hist = json.loads(r.read().decode("utf-8"))
@@ -187,7 +188,7 @@ class HttpTests(unittest.TestCase):
 
             with urllib.request.urlopen(base + "/api/timeline", timeout=5) as r:
                 tl = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(tl["version"], "2.2.0")
+            self.assertEqual(tl["version"], "2.2.1")
             self.assertGreaterEqual(tl["points"], 1)
             self.assertEqual(len(tl["times"]), tl["points"])
             self.assertEqual(len(tl["times_iso"]), tl["points"])
@@ -208,7 +209,8 @@ class HttpTests(unittest.TestCase):
                            "id=\"csvBtn\"", "id=\"watchNet\"", "id=\"watchThr\"",
                            "id=\"timeline\"", "id=\"tlLegend\"", "id=\"newAlertBar\"",
                            "id=\"projMode\"", "Isometric", "Perspective",
-                           "/api/export.csv", "/api/timeline", "v2.2.0",
+                           "/api/export.csv", "/api/timeline", "v2.2.1",
+                           "DeepSeek V4.1 Flash 1214", "opencode-go",
                            "no direction, distance, position, wall or people estimation"):
                 self.assertIn(needle, html)
             for removed in ("posmap", "calNet", "posSnap", "placeApMode", "/api/calibration",
@@ -240,7 +242,7 @@ class HttpTests(unittest.TestCase):
             self.assertTrue(data_line.startswith("data: {"))
             payload = json.loads(data_line[len("data: "):])
             self.assertIn("networks", payload)
-            self.assertEqual(payload["version"], "2.2.0")
+            self.assertEqual(payload["version"], "2.2.1")
         finally:
             st.stop()
             srv.shutdown()
@@ -253,7 +255,7 @@ class HttpTests(unittest.TestCase):
             rc = rf.main(["scan", "--input", str(SAMPLE), "--json", str(out)])
             self.assertEqual(rc, 0)
             data = json.loads(out.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], "2.2.0")
+            self.assertEqual(data["version"], "2.2.1")
             self.assertEqual(len(data["networks"]), 3)
 
 

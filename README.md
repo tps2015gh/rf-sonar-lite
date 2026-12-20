@@ -1,10 +1,14 @@
-# rf-sonar-lite v2.2.0 — Wi-Fi Signal Monitor
+# rf-sonar-lite v2.2.1 — Wi-Fi Signal Monitor
 
 **ตรวจวัดและแสดงความแรงสัญญาณ Wi-Fi รอบตัวโน้ตบุ๊กแบบเรียลไทม์ — วัดจริงเท่านั้น**
 
 เครื่องมือ Python (stdlib ล้วน ไม่ต้องติดตั้งอะไรเพิ่ม) อ่านค่าจาก Windows `netsh wlan show networks mode=bssid` แล้วแสดง **SSID / BSSID / ความแรง (%) / ประมาณ dBm / ช่อง / คลื่น / ประเภทวิทยุ** พร้อมประวัติความแรงย้อนหลัง ผ่านหน้าเว็บ 3D แท่งความแรง + API สำหรับโปรแกรมอื่น
 
-> ✅ **เวอร์ชันสะอาด v2.2.0:** เอาฟีเจอร์ที่เป็นการประมาณ/ไม่แน่นอนออกทั้งหมด — ไม่มีคาลิเบรตระยะทาง ไม่มีจุดอ้างอิง/หมุดอุปกรณ์ ไม่มีประมาณตำแหน่ง/ทิศทาง/ระยะทาง/กำแพง/คน · เหลือเฉพาะค่าที่วัดได้จริงและใช้งานง่าย
+> ✅ **เวอร์ชันสะอาด v2.2.1:** เอาฟีเจอร์ที่เป็นการประมาณ/ไม่แน่นอนออกทั้งหมด — ไม่มีคาลิเบรตระยะทาง ไม่มีจุดอ้างอิง/หมุดอุปกรณ์ ไม่มีประมาณตำแหน่ง/ทิศทาง/ระยะทาง/กำแพง/คน · เหลือเฉพาะค่าที่วัดได้จริงและใช้งานง่าย
+
+> 🤖 สร้างและพัฒนาโดย AI model: **DeepSeek V4.1 Flash 1214** (provider `opencode-go` · model id `deepseek-v4.1-flash`) — ดูใน footer หน้าเว็บและ field `built_with_ai` ของ API
+
+📚 **เอกสาร:** [คู่มือใช้งาน](docs/MANUAL.md) · [API Reference](docs/API.md) · [CHANGELOG](CHANGELOG.md)
 
 ## ใช้ง่าย ๆ
 
@@ -24,11 +28,17 @@ py rf_sonar.py
 - `⭐ เฝ้าดูเครือข่าย` — เลือกเครือข่าย + เกณฑ์แจ้งเตือน (หายไปจากสแกน หรือต่ำกว่า 30/40/50/60%) → มีแถบแจ้งเตือนด้านบน + จำค่าไว้ในเบราว์เซอร์
 - `🔍 ค้นหา SSID / BSSID` และ `แสดงเฉพาะ ≥ %` — กรองตารางและกราฟ 3D
 - `⬇ ดาวน์โหลด CSV` — ดึงผลสแกนล่าสุดพร้อมประวัติความแรง (เปิดใน Excel ได้)
-- ป้าย **`v2.2.0`** มุมขวาบน + footer — กด F5 แล้วดูเลข version เพื่อรู้ว่าโหลดหน้าใหม่ล่าสุด
+- ป้าย **`v2.2.1`** มุมขวาบน + footer — กด F5 แล้วดูเลข version เพื่อรู้ว่าโหลดหน้าใหม่ล่าสุด
 
 ## ภาพหน้าจอ
 
-![Wi-Fi Signal Monitor v2.2.0](docs/screenshot-live.png)
+![Wi-Fi Signal Monitor v2.2.1](docs/screenshot-live.png)
+
+## เอกสาร
+
+- **[คู่มือใช้งาน (docs/MANUAL.md)](docs/MANUAL.md)** — อธิบายทุกส่วนของหน้าเว็บ, โหมด Isometric/Perspective, การแจ้งเตือนเครือข่ายใหม่/เฝ้าดู, กราฟ timeline, คำสั่ง CLI, การแก้ปัญหา และข้อจำกัด
+- **[API Reference (docs/API.md)](docs/API.md)** — รายละเอียดทุก endpoint, field ทั้งหมด, ตัวอย่าง JSON และตัวอย่างเรียกจาก PowerShell / Python / curl
+- **[CHANGELOG.md](CHANGELOG.md)** — ประวัติการเปลี่ยนแปลงทุกเวอร์ชัน
 
 ## สิ่งที่วัดได้จริง (และที่แสดง)
 
@@ -41,7 +51,7 @@ py rf_sonar.py
 | Trend / ประวัติ | ผลต่างจากสแกนก่อนหน้า + ค่า RSSI ย้อนหลังต่อ BSSID |
 | สรุป | จำนวนเครือข่าย/SSID, แรงสุด, เฉลี่ย, ช่วง %, จำนวนแบนด์ |
 
-## สิ่งที่เอาออกใน v2.2.0 (clean)
+## สิ่งที่เอาออกใน v2.2.1 (clean)
 
 - ❌ คาลิเบรตระยะทาง (`Tx`/`n`, `calibration.json`) และระยะประมาณจาก RSSI
 - ❌ จุดอ้างอิง/ปักหมุดอุปกรณ์อ้างอิงบนแผนที่ (`ap_positions.json`)
@@ -74,7 +84,7 @@ py rf_sonar.py serve --port 8766 --interval 2 --input docs\demo_environment.txt 
 
 | Method & path | คำอธิบาย |
 |---|---|
-| `GET /api/status` | สถานะล่าสุดทั้งหมด: `version`, `ok`, `source`, `generated_at`, `scan_interval_s`, `scan_count`, `uptime_s`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history, is_new, first_seen_at), `new_networks` (เครือข่ายที่เพิ่งพบครั้งแรก) |
+| `GET /api/status` | สถานะล่าสุดทั้งหมด: `version`, `built_with_ai`, `ok`, `source`, `generated_at`, `scan_interval_s`, `scan_count`, `uptime_s`, `last_scan_at`, `last_scan_age_s`, `stale`, `error`, `summary`, `networks` (ssid, bssid, signal_pct, rssi_dbm_est, channel, band, radio, trend_pct, history, is_new, first_seen_at), `new_networks` (เครือข่ายที่เพิ่งพบครั้งแรก) |
 | `GET /api/status?refresh=1` | สั่งสแกนใหม่ทันทีแล้วคืน JSON |
 | `GET /api/health` | health check สั้น ๆ (`ok`, `version`, `last_scan_age_s`, `stale`, `error`) |
 | `GET /api/history` | ประวัติ RSSI ย้อนหลังต่อ BSSID |
@@ -100,7 +110,8 @@ print(s["version"], s["summary"]["strongest_ssid"], s["summary"]["strongest_sign
 {
   "ok": true,
   "service": "rf-sonar-lite",
-  "version": "2.2.0",
+  "version": "2.2.1",
+  "built_with_ai": "DeepSeek V4.1 Flash 1214 (opencode-go / deepseek-v4.1-flash)",
   "mode": "wifi-signal-monitor",
   "source": "windows-netsh",
   "scan_interval_s": 4.0,
@@ -126,6 +137,12 @@ py -m unittest discover -s tests -v
 ```
 
 ผลทดสอบบนเครื่องที่พัฒนา: **11 tests OK** · live server ทำงานจริงกับ Wi-Fi รอบตัว (เห็น hotspot OPPO A76 ~93–98% / −52 dBm, สแกนทุก 4 วิ, `/api/status` + `/api/health` + `/api/history` + `/api/timeline` + `/api/export.csv` + `/api/stream` ผ่าน; ตรวจการแจ้งเครือข่ายใหม่และกราฟ timeline จากเดโมแล้ว) · เอนด์พอยต์เก่าที่ถูกเอาออกทั้งหมดตอบ 404
+
+## AI Model Credit
+
+- สร้างและพัฒนาโดย AI model: **DeepSeek V4.1 Flash 1214**
+- Provider: `opencode-go` · Model ID: `deepseek-v4.1-flash`
+- แสดงใน footer หน้าเว็บ และ field `built_with_ai` ของ `/api/status`, `/api/timeline`, `/api`
 
 ## License (สรุป — ฉบับเต็มดู [LICENSE](LICENSE))
 

@@ -31,7 +31,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
+AI_MODEL_CREDIT = "DeepSeek V4.1 Flash 1214 (opencode-go / deepseek-v4.1-flash)"
 
 SSID_RE = re.compile(r"^\s*SSID\s+\d+\s*:\s*(.*)$")
 BSSID_RE = re.compile(r"^\s*BSSID\s+\d+\s*:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
@@ -272,6 +273,7 @@ class EnvironmentState:
                 "ok": self.last_error is None and self.last_scan_epoch is not None,
                 "service": "rf-sonar-lite",
                 "version": APP_VERSION,
+                "built_with_ai": AI_MODEL_CREDIT,
                 "mode": "wifi-signal-monitor",
                 "source": self.source,
                 "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -313,6 +315,7 @@ class EnvironmentState:
                 "ok": True,
                 "service": "rf-sonar-lite",
                 "version": APP_VERSION,
+                "built_with_ai": AI_MODEL_CREDIT,
                 "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                 "interval_s": self.interval,
                 "points": len(self.timeline),
@@ -503,7 +506,7 @@ GET  http://<span id="apiHost">127.0.0.1:8765</span>/api/stream         # Server
 POST http://<span id="apiHost">127.0.0.1:8765</span>/api/refresh        # สั่งสแกนใหม่ทันที (คืน JSON สถานะ)</pre>
 </details>
 
-<footer>rf-sonar-lite v__APP_VERSION__ · Wi-Fi signal monitor (measured RSSI only — no direction, distance, position, wall or people estimation) · self-contained, no external requests · <span id="footTime"></span></footer>
+<footer>rf-sonar-lite v__APP_VERSION__ · Wi-Fi signal monitor (measured RSSI only — no direction, distance, position, wall or people estimation) · self-contained, no external requests · AI model: DeepSeek V4.1 Flash 1214 (opencode-go) · <span id="footTime"></span></footer>
 </div>
 <script>__JS__</script></body></html>
 """
@@ -1279,6 +1282,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             self._json(200, {
                 "service": "rf-sonar-lite",
                 "version": APP_VERSION,
+                "built_with_ai": AI_MODEL_CREDIT,
                 "endpoints": {
                     "GET /api/status": "current measured status JSON (+ ?refresh=1 to scan now)",
                     "GET /api/health": "short health check",
